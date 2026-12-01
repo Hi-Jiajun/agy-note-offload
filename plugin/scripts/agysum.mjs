@@ -7,7 +7,7 @@
  *   node agysum.mjs <transcript.jsonl | 会话ID | 前缀> [--tail 40] [--width 120] [--full] [--tools] [--search <kw>] [--json]
  */
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { getBrainDirs, shortPath } from '../lib/paths.mjs';
 
 const USAGE =
@@ -16,12 +16,20 @@ const USAGE =
 
 const INITIAL_TAIL_CHUNK_BYTES = 512 * 1024;
 const MAX_MODIFIED_FILES = 15;
+const GEMINI_BLOCK_MARKER = 'blocked by Gemini';
+const GEMINI_BLOCK_PHRASE = "This request was blocked by Gemini's filters.";
+const GEMINI_BLOCK_SUFFIX = 'policies.google.com/terms/generative-ai/use-policy).';
 const FILE_WRITE_TOOLS = new Set([
   'write_file',
   'edit_file',
   'write_to_file',
   'replace_file_content',
   'multi_replace_file_content',
+]);
+const BATCH_EDIT_TOOLS = new Set([
+  'apply_edits',
+  'fast_apply_edits',
+  'mcp_agy-fast_fast_apply_edits',
 ]);
 
 function fail(msg, code = 1) {
@@ -206,26 +214,116 @@ function flat(text, width) {
   return out.length <= width ? out : `${out.slice(0, width)}…`;
 }
 
+function unwrapArgValue(val) {
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  if (!trimmed) return val;
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+    trimmed === 'true' ||
+    trimmed === 'false' ||
+    trimmed === 'null'
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+function unwrapArgsObject(raw) {
+  let obj = raw;
+  if (typeof obj === 'string') {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return { raw: obj };
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    out[k] = unwrapArgValue(v);
+  }
+  return out;
+}
+
 function normalizeToolCall(tc) {
   if (!tc || typeof tc !== 'object') return null;
   const name = String(tc.name || tc.tool_name || tc.function?.name || '').trim();
   if (!name) return null;
-  let args = tc.arguments ?? tc.args ?? tc.function?.arguments ?? {};
-  if (typeof args === 'string') {
-    try {
-      args = JSON.parse(args);
-    } catch {
-      args = { raw: args };
+  const args = unwrapArgsObject(tc.arguments ?? tc.args ?? tc.function?.arguments ?? {});
+  return { name, args };
+}
+
+function extractBatchEditPayload(norm) {
+  const baseName = norm.name.split(':').pop();
+  if (BATCH_EDIT_TOOLS.has(baseName)) {
+    return norm.args;
+  }
+  if (baseName === 'call_mcp_tool') {
+    const toolName = String(norm.args.ToolName || norm.args.toolName || '').trim();
+    if (BATCH_EDIT_TOOLS.has(toolName)) {
+      return unwrapArgsObject(norm.args.Arguments ?? norm.args.arguments ?? {});
     }
   }
-  if (!args || typeof args !== 'object') args = {};
-  return { name, args };
+  return null;
+}
+
+function extractBatchEditPaths(norm) {
+  const payload = extractBatchEditPayload(norm);
+  if (!payload || payload.dryRun === true || String(payload.dryRun || '').toLowerCase() === 'true') {
+    return [];
+  }
+  const cwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd.trim() : '';
+  const resolveEditPath = (raw) => {
+    const cleaned = String(raw || '').trim();
+    if (!cleaned) return '';
+    const resolved = !isAbsolute(cleaned) && !cleaned.startsWith('~') && cwd ? join(cwd, cleaned) : cleaned;
+    return shortPath(resolved);
+  };
+
+  let edits = payload.edits;
+  if (typeof edits === 'string') {
+    try {
+      edits = JSON.parse(edits);
+    } catch {
+      // 压缩版 transcript.jsonl 中超长 edits 字符串可能被截断，正则兜底提取未截断的 path 字段
+      const paths = [];
+      for (const m of edits.matchAll(/"path"\s*:\s*"((?:[^"\\]|\\.)+)"/g)) {
+        try {
+          const decoded = JSON.parse(`"${m[1]}"`);
+          const disp = resolveEditPath(decoded);
+          if (disp) paths.push(disp);
+        } catch {
+          // 忽略异常转义
+        }
+      }
+      return paths;
+    }
+  }
+  if (!Array.isArray(edits) || edits.length === 0) return [];
+  const paths = [];
+  for (const item of edits) {
+    if (!item || typeof item !== 'object') continue;
+    const disp = resolveEditPath(item.path || item.Path || '');
+    if (disp) paths.push(disp);
+  }
+  return paths;
 }
 
 function summarizeToolCall(tc, width = 80) {
   const norm = normalizeToolCall(tc);
   if (!norm) return '';
   const { name, args } = norm;
+  const batchPaths = extractBatchEditPaths(norm);
+  if (batchPaths.length > 0) {
+    return `apply_edits(${flat(batchPaths.join(', '), width)})`;
+  }
   const targetPath = args.Path || args.path || args.TargetFile || args.file_path || args.target_file || '';
   if (targetPath) {
     return `${name}(${shortPath(String(targetPath))})`;
@@ -244,26 +342,55 @@ function summarizeToolCall(tc, width = 80) {
 function extractModifiedFiles(rows, maxFiles = MAX_MODIFIED_FILES) {
   const seen = new Set();
   const unique = [];
+  const pushUnique = (disp) => {
+    if (disp && !seen.has(disp)) {
+      seen.add(disp);
+      unique.push(disp);
+    }
+  };
   for (const r of rows) {
     const calls = Array.isArray(r.tool_calls) ? r.tool_calls : [];
     for (const tc of calls) {
       const norm = normalizeToolCall(tc);
       if (!norm) continue;
+      const batchPaths = extractBatchEditPaths(norm);
+      if (batchPaths.length > 0) {
+        for (const p of batchPaths) pushUnique(p);
+        continue;
+      }
       const baseName = norm.name.split(':').pop();
       if (!FILE_WRITE_TOOLS.has(baseName)) continue;
       const rawPath = norm.args.Path || norm.args.path || norm.args.TargetFile || norm.args.file_path || norm.args.target_file || '';
       if (!rawPath) continue;
-      const disp = shortPath(String(rawPath));
-      if (!seen.has(disp)) {
-        seen.add(disp);
-        unique.push(disp);
-      }
+      pushUnique(shortPath(String(rawPath)));
     }
   }
   return {
     files: unique.slice(0, maxFiles),
     totalUnique: unique.length,
   };
+}
+
+function isGeminiBlockStep(r) {
+  if (!r || typeof r !== 'object') return false;
+  if (r.type && r.type !== 'PLANNER_RESPONSE') return false;
+  if (typeof r.content !== 'string') return false;
+  const trimmed = r.content.trimEnd();
+  if (!trimmed.includes(GEMINI_BLOCK_MARKER)) return false;
+  const tail = trimmed.slice(-460);
+  if (tail.endsWith(GEMINI_BLOCK_SUFFIX) && tail.includes(GEMINI_BLOCK_PHRASE)) {
+    return true;
+  }
+  return trimmed.length <= 600;
+}
+
+function isSafetyErrorStep(r) {
+  return Boolean(
+    r &&
+    r.type === 'PLANNER_RESPONSE' &&
+    typeof r.error === 'string' &&
+    /blocked by content safety filters/i.test(r.error),
+  );
 }
 
 function formatStepContent(r) {
@@ -276,8 +403,11 @@ function formatStepContent(r) {
   } else {
     c = JSON.stringify(rawC);
   }
-  if (c.includes('blocked by Gemini')) {
-    c = '[被拦]';
+  if (isGeminiBlockStep(r)) {
+    const stripped = c.trimEnd().replace(/\s*This request was blocked by Gemini's filters\.[\s\S]*$/i, '').trim();
+    c = stripped ? `${stripped} [后段被拦]` : '[被拦]';
+  } else if (!c.trim() && typeof r.error === 'string' && r.error.trim()) {
+    c = `[错误: ${r.error.trim()}]`;
   }
   return c;
 }
@@ -315,9 +445,8 @@ function main() {
   }
 
   const picked = (args.full || kw) ? visibleRows : visibleRows.slice(-args.tail);
-  const blocked = rows.filter(
-    (r) => typeof r.content === 'string' && r.content.includes('blocked by Gemini'),
-  ).length;
+  const blocked = rows.filter((r) => isGeminiBlockStep(r)).length;
+  const safetyErrors = rows.filter((r) => isSafetyErrorStep(r)).length;
   const mod = extractModifiedFiles(rows, MAX_MODIFIED_FILES);
 
   if (args.json) {
@@ -329,6 +458,7 @@ function main() {
       matchedSteps: visibleRows.length,
       returnedSteps: picked.length,
       blocked,
+      safetyErrors,
       badLines,
       search: args.search || '',
       modifiedFiles: mod.files,
@@ -339,13 +469,14 @@ function main() {
   }
 
   const badNote = badLines ? `（跳过 ${badLines} 行损坏记录）` : '';
+  const safetyNote = safetyErrors ? `、安全拒答 ${safetyErrors} 次` : '';
   const partialNote = partialRead ? '（尾部快读窗口）' : '';
   const sliceLabel = kw
     ? `匹配 "${args.search}" 共 ${picked.length} 步`
     : (args.full ? '全部' : `最后 ${picked.length} 步`);
 
   process.stdout.write(`# ${path}\n`);
-  process.stdout.write(`# 共 ${rows.length} 步${partialNote}，其中被拦 ${blocked} 次${badNote}；下面取 ${sliceLabel}\n`);
+  process.stdout.write(`# 共 ${rows.length} 步${partialNote}，其中被拦 ${blocked} 次${safetyNote}${badNote}；下面取 ${sliceLabel}\n`);
 
   for (const s of picked) {
     process.stdout.write(`${s.who}${s.step}: ${s.text}\n`);

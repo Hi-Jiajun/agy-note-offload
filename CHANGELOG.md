@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.3.1] - 2026-12-02
+
+### Improved
+- **短回复免建碎文件**：更新 `hook-notice.mjs` 落盘规则与 `SKILL.md`，仅当本轮产生实质调研结论、代码改动、命令产物或阶段进展时才新建递增 `turn-N.md` 并更新 `status.md`；简短确认、追问澄清直接 1~3 行对话作答，避免生成数百字节的 `turn-N.md` 碎文件。
+- **`agysum.mjs` 修复真实轨迹参数解包并适配 `agy-fast` 批量编辑**：自动解包 Antigravity 真实 `transcript.jsonl` 中二次 JSON 编码的 `tool_calls.arguments` 字符串（修复此前修改文件路径误带双引号并拼接当前目录的老问题），修改文件清单与 `--tools` 摘要新增支持 `mcp_agy-fast_fast_apply_edits` / `apply_edits`（含 `call_mcp_tool` 封装、`dryRun` 跳过及压缩轨迹截断兜底）；精准识别 Gemini 拦截后缀防止长文提及误报，并将空正文的模型 `error`（含内容安全拒答）清晰展示为 `[错误: ...]` 并单独统计 `safetyErrors`。
+
+### Fixed
+- **`hook-notice.mjs` / `hook-retry.mjs` 回退边界与性能小修**：`Stop` 自动升级静默绑定会话为落盘态时补录 `offload_step = curStep`，同时修复 `hook-notice.mjs` 回退到“早于落盘步数但晚于静默绑定步数”区间时误删有效 `note_dir` 的边界漏洞；`hook-retry.mjs` 复用已加载的 `cfg` 传给 `applySanitizeIfEnabled`，消除锁内重复读盘。
+- **修正 `plugin.json` 快捷提示词**：移除默认未软链的裸命令 `agysum` 字样，避免点击快捷提示词直接触发 `command not found`。
+- **路径表面检测正则兼容正反斜杠**：`paths.mjs` 与 `conflicts.mjs` 统一匹配 `/` 与 `\` 分隔符。
+
 ## [2.3.0] - 2026-12-01
 
 ### Added

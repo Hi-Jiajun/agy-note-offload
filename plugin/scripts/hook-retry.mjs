@@ -658,6 +658,9 @@ function main() {
       tier = 'plan';
       reasonTpl = PLAN_OFFLOAD_MODE;
       entry.offload_mode = true;
+      if (!Number.isInteger(entry.offload_step) && Number.isInteger(curStep)) {
+        entry.offload_step = curStep;
+      }
       entry.defer_alias = true;
       noteDir = resolveNoteDir(conv, entry, { create: false });
     } else if (tries === 1 && !longAnswer && !bigCtx) {
@@ -669,6 +672,9 @@ function main() {
       tier = 2;
       reasonTpl = OFFLOAD_MODE;
       entry.offload_mode = true;
+      if (!Number.isInteger(entry.offload_step) && Number.isInteger(curStep)) {
+        entry.offload_step = curStep;
+      }
       entry.defer_alias = true;
       noteDir = resolveNoteDir(conv, entry, { create: true });
     }
@@ -681,7 +687,7 @@ function main() {
     const reasonRaw = reasonTpl
       .replaceAll('{dir}', noteDir)
       .replaceAll('{n}', String(turnNum));
-    const reason = applySanitizeIfEnabled(reasonRaw, process.env);
+    const reason = applySanitizeIfEnabled(reasonRaw, process.env, cfg);
     logLine =
       `stop conv=${conv} tier=${tier} plan=${Number(planMode)} ` +
       `long=${Number(longAnswer)} big=${Number(bigCtx)} ctx=${totalCtx} zero_out=${Number(zeroOut)} turn=${turnNum} dir=${noteDir}`;

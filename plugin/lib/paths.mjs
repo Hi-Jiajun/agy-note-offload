@@ -117,7 +117,7 @@ export function getDataDir(env = process.env, hintPath = '') {
     }
   }
   if (hintPath) {
-    const match = String(hintPath).match(/\/\.gemini\/(antigravity(?:-cli|-ide)?)\//);
+    const match = String(hintPath).match(/[\\/]\.gemini[\\/](antigravity(?:-cli|-ide)?)[\\/]/);
     if (match) {
       return join(home, '.gemini', match[1], 'plugin_data', 'note-offload');
     }

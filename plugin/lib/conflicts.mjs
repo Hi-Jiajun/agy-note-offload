@@ -44,7 +44,7 @@ function isPluginExplicitlyDisabled(globalCfg, pluginDirName) {
 function findControlTowerRegistries(workspacePaths, env = process.env, hintPath = '') {
   if (!Array.isArray(workspacePaths) || workspacePaths.length === 0) return [];
   const home = getHomeDir(env);
-  const surfaceMatch = String(hintPath || '').match(/\/\.gemini\/(antigravity(?:-cli|-ide)?)\//);
+  const surfaceMatch = String(hintPath || '').match(/[\\/]\.gemini[\\/](antigravity(?:-cli|-ide)?)[\\/]/);
   const surfaces = [...new Set([
     ...(surfaceMatch ? [surfaceMatch[1]] : []),
     'antigravity',

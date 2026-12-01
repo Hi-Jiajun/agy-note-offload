@@ -62,7 +62,8 @@ const OFFLOAD_RULE =
   '[落盘模式] 本会话采用双向文件工作流：单一目标目录为 {dir}（严禁同时往多个落盘目录双写）；' +
   '若处于规划阶段（Plan Mode / Orchestrator），保持只读调研不直接写文件，调用 exit_plan_mode 时完整传递核心分析结论、' +
   '精确改动方案、验证命令与 Re-plan if 回退条件（仅禁止直接粘贴原始长日志或大段反汇编文本），由执行阶段写入 {dir}/turn-<递增序号>.md ' +
-  '并同步更新 {dir}/status.md（复核回合若已落盘完毕则直接精简收尾）；执行阶段按目录内现有最大序号 +1 连续写入 turn-N.md 并更新 status.md，' +
+  '并同步更新 {dir}/status.md（复核回合若已落盘完毕则直接精简收尾）；执行阶段仅当本轮产生实质调研结论、代码改动、命令产物或阶段进展时，' +
+  '按目录内现有最大序号 +1 连续写入 turn-N.md 并更新 status.md（纯简短确认、追问澄清或无新产物的短回复直接 1~3 行对话作答，免建碎文件），' +
   '需调用 enter_plan_mode 回退规划复核前亦应先将阶段进展写入 turn-N.md 与 status.md，' +
   '脚本详细输出直写文件（终端 stdout <= 20 行摘要），读大文件用 read_file 分片读取；' +
   '中间调用工具仅保留极简单句里程碑、禁刷长文；每轮收尾控制在 1~3 行（结论正文 <= 150 字，附可点击 [文件名](file://<绝对路径>) 链接，链接路径长度不计入字数）；' +
@@ -465,12 +466,13 @@ function main() {
           message: `步数回退至启用前 (${prevStep} -> ${initSteps})，重置落盘状态`,
           detail: { prevStep, initSteps, scope: 'full' },
         });
-        if ((explicitOffload || wsDir) && (!getIsCtController() || explicitOffload)) {
-          const keptDir = wsDir || (initSteps > bindStep ? entry.note_dir : '');
+        const keptDir = wsDir || (entry.note_dir && initSteps > bindStep ? entry.note_dir : '');
+        const keptBindStep = wsDir ? curInitStep : (keptDir ? bindStep : undefined);
+        if ((explicitOffload || keptDir) && (!getIsCtController() || explicitOffload)) {
           entry = { ts: now };
           if (keptDir) {
             entry.note_dir = keptDir;
-            entry.bind_step = curInitStep;
+            entry.bind_step = keptBindStep;
           }
           if (curSig) entry.last_input_sig = curSig;
           if (!explicitOffload) {

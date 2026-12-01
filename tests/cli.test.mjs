@@ -243,6 +243,83 @@ describe('CLI 脚本：agynote / agysum / neturl', () => {
     assert.equal(tailJson.partialRead, true);
     assert.equal(tailJson.returnedSteps, 5);
     assert.equal(tailJson.steps[tailJson.steps.length - 1].step, 110);
+
+    // 验证 agy-fast 批量编辑文件识别（含 call_mcp_tool 封装、跳过 dryRun）、错误步可见与长文提及不误报被拦
+    const batchPath = join(sb.root, 'batch-transcript.jsonl');
+    const longDiscuss = '正在分析历史记录里提到的 blocked by Gemini 日志特征与修复方案。'.repeat(25);
+    writeFileSync(
+      batchPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          content: longDiscuss,
+          tool_calls: [
+            {
+              name: 'mcp_agy-fast_fast_apply_edits',
+              arguments: {
+                cwd: sb.root,
+                edits: [{ path: 'src/a.mjs' }, { path: join(sb.root, 'src', 'b.mjs') }],
+              },
+            },
+            {
+              name: 'mcp_agy-fast_fast_apply_edits',
+              arguments: {
+                cwd: JSON.stringify(sb.root),
+                dryRun: 'true',
+                edits: JSON.stringify([{ path: 'src/dry-only.mjs' }]),
+              },
+            },
+            {
+              name: 'edit_file',
+              arguments: {
+                Path: JSON.stringify(join(sb.root, 'src', 'quoted.mjs')),
+              },
+            },
+            {
+              name: 'mcp_agy-fast_fast_apply_edits',
+              arguments: {
+                cwd: JSON.stringify(sb.root),
+                edits: '[{"path":"src/trunc.mjs","hunks":[{"target":"long truncated...',
+              },
+            },
+            {
+              name: 'call_mcp_tool',
+              arguments: {
+                ServerName: '"agy-fast_fast"',
+                ToolName: '"apply_edits"',
+                Arguments: JSON.stringify({
+                  cwd: sb.root,
+                  edits: JSON.stringify([{ path: 'src/c.mjs' }]),
+                }),
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'ERROR',
+          error: 'response was blocked by content safety filters',
+        }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const batchJson = JSON.parse(execFileSync(process.execPath, [AGYSUM, batchPath, '--tools', '--json'], {
+      env: sb.env,
+      encoding: 'utf-8',
+    }));
+    assert.equal(batchJson.blocked, 0);
+    assert.equal(batchJson.safetyErrors, 1);
+    assert.equal(batchJson.modifiedFilesTotal, 5);
+    assert.equal(batchJson.modifiedFiles.some((p) => p.endsWith('src/a.mjs')), true);
+    assert.equal(batchJson.modifiedFiles.some((p) => p.endsWith('src/b.mjs')), true);
+    assert.equal(batchJson.modifiedFiles.some((p) => p.endsWith('src/c.mjs')), true);
+    assert.equal(batchJson.modifiedFiles.some((p) => p.endsWith('src/quoted.mjs') && !p.includes('"')), true);
+    assert.equal(batchJson.modifiedFiles.some((p) => p.endsWith('src/trunc.mjs')), true);
+    assert.equal(batchJson.modifiedFiles.some((p) => p.endsWith('src/dry-only.mjs')), false);
+    assert.match(batchJson.steps[0].tools[0], /^apply_edits\(.*src\/a\.mjs/);
+    assert.match(batchJson.steps[1].text, /\[错误: response was blocked by content safety filters\]/);
   });
 
   it('neturl 精准查重、拒收保留关键字与隔离读写正常', () => {

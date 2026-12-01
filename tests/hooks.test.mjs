@@ -845,4 +845,56 @@ describe('hooks 生命周期：按需零污染、Orchestrator 确认、Stop 递�
     ]);
     assert.equal(runHook(RETRY, { conversationId: 'sub-conv-2', transcriptPath: plainSub }, sb.env), '{}');
   });
+
+  it('Stop 自动升级落盘记录 offload_step 边界，且落盘规则包含短回复免建碎文件条款', () => {
+    const sb = newSandbox();
+    const stateFile = join(sb.dataDir, '.filter-retry-state.json');
+    const transcript = join(sb.root, 'esc.jsonl');
+
+    // 1. 显式开启落盘规则中包含短确认免建碎文件说明
+    const ruleOut = JSON.parse(runHook(NOTICE, {
+      conversationId: 'short-rule-1',
+      initialNumSteps: 1,
+      lastUserInput: '/note-offload 开始检查',
+    }, sb.env));
+    assert.match(ruleOut.injectSteps[0].systemMessage.systemMessage, /免建碎文件/);
+
+    // 2. 静默绑定工作台后在 step=40 经 Stop 自动升级为 offload_mode，应记录 offload_step=40
+    assert.equal(runHook(NOTICE, {
+      conversationId: 'esc-rw-1',
+      initialNumSteps: 2,
+      lastUserInput: '请检查 ~/agy-notes/ws-esc/status.md',
+    }, sb.env), '{}');
+    writeTranscript(transcript, [{
+      step_index: 40,
+      type: 'PLANNER_RESPONSE',
+      output_tokens: 1500,
+      content: "This request was blocked by Gemini's filters.",
+    }]);
+    assert.match(runHook(RETRY, { conversationId: 'esc-rw-1', transcriptPath: transcript }, sb.env), /\[落盘\]/);
+    const stEsc = JSON.parse(readFileSync(stateFile, 'utf-8'))['esc-rw-1'];
+    assert.equal(stEsc.offload_mode, true);
+    assert.equal(stEsc.offload_step, 40);
+
+    // 3. 回退到 step=10（早于自动升级步数 40，晚于静默绑定步数 2）：应撤销落盘态但保留静默绑定的 note_dir
+    assert.equal(runHook(NOTICE, {
+      conversationId: 'esc-rw-1',
+      initialNumSteps: 10,
+      lastUserInput: '换个思路重新讨论',
+    }, sb.env), '{}');
+    const stAfterRewind = JSON.parse(readFileSync(stateFile, 'utf-8'))['esc-rw-1'];
+    assert.equal(stAfterRewind.offload_mode, undefined);
+    assert.equal(stAfterRewind.note_dir, join(sb.noteRoot, 'ws-esc'));
+    assert.equal(stAfterRewind.bind_step, 2);
+
+    // 4. 若继续回退至静默绑定步数之前（step=1 <= bind_step=2），则彻底清除该会话条目
+    writeTranscript(transcript, [{ step_index: 12, type: 'PLANNER_RESPONSE', content: 'ok' }]);
+    assert.equal(runHook(RETRY, { conversationId: 'esc-rw-1', transcriptPath: transcript }, sb.env), '{}');
+    assert.equal(runHook(NOTICE, {
+      conversationId: 'esc-rw-1',
+      initialNumSteps: 1,
+      lastUserInput: '回到最初改成纯闲聊',
+    }, sb.env), '{}');
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf-8'))['esc-rw-1'], undefined);
+  });
 });
