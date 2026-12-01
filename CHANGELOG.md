@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.3.0] - 2026-12-01
+
+### Added
+- **工作台批量逻辑归档（CLI + Sidecar）与目录体积统计**：
+  - `plugin/lib/archive.mjs` 新增 `parseOlderThanDays` 与 `archiveWorkspacesBatch`，支持按最后更新时间阈值、前缀过滤与 `--dry-run` 预演批量归档（默认无损逻辑归档不断历史 `file://` 链接，自动跳过近期仍有活跃绑定的工作台）。
+  - `plugin/scripts/agynote.mjs` 支持 `agynote archive --older-than <Nd> [--prefix <pfx>] [--dry-run] [--move] [--json]`。
+  - Sidecar 后端新增 `POST /api/workspace/archive-batch`、工作台 `totalBytes` 与 `staleWorkspaceCount7d`/`staleWorkspaceBytes7d` 统计；前端卡片新增体积展示（`>= 5 MB` 醒目标签）及「逻辑归档 >7 天」两步点击确认条（严禁原生弹窗）。
+- **未绑定工作台轻量状态推断与智能摘要提取**：`plugin/lib/workspace.mjs` 升级 `readStatusSummary`（自动跳过 `Mode`/`Work Directory` 等配置元信息行并识别 `# Status:` 标题与裸 `DONE` 首行），新增 `inferWorkspaceStatus` 为 Swarm/子代理自建工作台自动标注 `DONE`/`WIP`/`PENDING`/`BLOCKED`，同步接入 `agynote status` 与 Sidecar 看板。
+- **新增 Ring 3 故障回放夹具 `R08`**（`08-midstream-block-and-subagent.replay.json`）及配套单元测试。
+
+### Fixed
+- **修复长前缀中段 Gemini 过滤拦截漏判**：`plugin/scripts/hook-retry.mjs` 用 `isGeminiFilterBlocked` 替代 `body.length <= 600` 粗判断，精准识别任意长度正文后追加官方拦截后缀的场景，同时杜绝正常回复中提及 `blocked by Gemini` 时的误触发。
+- **支持 `invoke_subagent` 子代理 `[Message]` 落盘派单续跑**：当轨迹无 `USER_INPUT` 时，`hook-retry.mjs` 从非 Hook 自注入的 `[Message]` 派单内容提取显式 `/note-offload` 或命名工作台目录，普通无落盘需求的子代理继续保持零介入。
+- **修复 `scripts/offload-miner.mjs` 三处遥测口径失真**：过滤已过 7 天 TTL 的旧状态条目、`large_workspace_scale` 提案改按未归档活跃目录数判定、脚本抽样改用精确 `PLANNER_RESPONSE` 拦截后缀并拆分统计 `claudeSafetyBlocks`。
+
+### Changed
+- **升级 GitHub Actions 至 Node 24 兼容主版本**：`.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 升级至 `actions/checkout@v7`、`actions/setup-node@v7` 与 `softprops/action-gh-release@v3`，消除 Node 20 运行时弃用告警。
+
 ## [2.2.3] - 2026-11-27
 
 ### Fixed

@@ -47,6 +47,7 @@ description: >-
   - `node <插件目录>/scripts/agynote.mjs show <工作台名或前缀>`（展示看板摘要、全部关联历史会话与最新详稿）
   - `node <插件目录>/scripts/agynote.mjs status [all] [--archived] [--dead] [--filter <kw>] [--json]`
   - `node <插件目录>/scripts/agynote.mjs archive <工作台名> [--move]`（默认逻辑归档保留原路径不断链；`--move` 物理移入 `_archive/`）
+  - `node <插件目录>/scripts/agynote.mjs archive --older-than <Nd> [--prefix <pfx>] [--dry-run] [--move] [--json]`（按天数阈值批量安全归档）
   - `node <插件目录>/scripts/agynote.mjs unarchive <工作台名>`
   - `node <插件目录>/scripts/agynote.mjs reset <会话ID或前缀>`（解除单会话重试与熔断锁定）
   - `node <插件目录>/scripts/agynote.mjs clean`

@@ -35,6 +35,7 @@ const state = {
   wsFilter: 'all',
   wsSort: 'updated',
   wsFilterOpen: false,
+  staleArchiveArmedUntil: 0,
   settingsOpen: false,
   conflictsExpanded: false,
   conflictsAutoInitialized: false,
@@ -432,6 +433,24 @@ const state = {
       emptyBar.classList.add('hidden');
     }
 
+    const staleCount = Number(snap.staleWorkspaceCount7d || 0);
+    const staleBytes = Number(snap.staleWorkspaceBytes7d || 0);
+    const staleBar = $('stale-archive-bar');
+    const staleBtn = $('btn-archive-stale');
+    if (staleBar && staleBtn) {
+      if (state.wsFilter !== 'archived' && staleCount >= 5) {
+        staleBar.classList.remove('hidden');
+        $('stale-archive-text').textContent = `检测到 ${staleCount} 个超 7 天历史目录 (${fmtBytes(staleBytes)})`;
+        const armed = Date.now() < state.staleArchiveArmedUntil;
+        staleBtn.textContent = armed ? `确认归档 ${staleCount} 个` : '逻辑归档 >7 天';
+        staleBtn.classList.toggle('primary', armed);
+        staleBtn.classList.toggle('ghost', !armed);
+      } else {
+        staleBar.classList.add('hidden');
+        state.staleArchiveArmedUntil = 0;
+      }
+    }
+
     const filterActive = state.wsFilter !== 'all' || state.wsSort !== 'updated';
     $('ws-filter-dot').classList.toggle('hidden', !filterActive);
 
@@ -471,8 +490,12 @@ const state = {
       if (w.archived) {
         tags.push('<span class="tag-pill warn">已归档</span>');
       }
+      if (Number(w.totalBytes || 0) >= 5 * 1024 * 1024) {
+        tags.push(`<span class="tag-pill warn tabular">${fmtBytes(w.totalBytes)}</span>`);
+      }
 
       const metaParts = [`${w.fileCount} 文件`];
+      if (Number(w.totalBytes || 0) > 0) metaParts.push(fmtBytes(w.totalBytes));
       if (w.step != null) metaParts.push(`步数 ${w.step}`);
       metaParts.push(fmtTime(w.updatedAtMs));
 
@@ -1420,6 +1443,31 @@ const state = {
       await refreshAll(false);
     } catch (err) {
       showToast(err.message || '清理失败', true);
+    }
+  });
+
+  $('btn-archive-stale')?.addEventListener('click', async () => {
+    const staleCount = Number(state.snap?.staleWorkspaceCount7d || 0);
+    if (staleCount <= 0) return;
+    if (Date.now() >= state.staleArchiveArmedUntil) {
+      state.staleArchiveArmedUntil = Date.now() + 6000;
+      renderWorkspaces();
+      showToast(`再次点击即可逻辑归档 ${staleCount} 个超 7 天工作台（不移动磁盘文件）`);
+      setTimeout(() => {
+        if (Date.now() >= state.staleArchiveArmedUntil && state.staleArchiveArmedUntil > 0) {
+          state.staleArchiveArmedUntil = 0;
+          renderWorkspaces();
+        }
+      }, 6100);
+      return;
+    }
+    state.staleArchiveArmedUntil = 0;
+    try {
+      const res = await apiPost('/api/workspace/archive-batch', { olderThanDays: 7, move: false });
+      showToast(`已逻辑归档 ${res.count} 个历史工作台（原路径保留不断链）`);
+      await refreshAll(false);
+    } catch (err) {
+      showToast(err.message || '批量归档失败', true);
     }
   });
 

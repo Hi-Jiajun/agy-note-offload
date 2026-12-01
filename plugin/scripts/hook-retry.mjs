@@ -25,6 +25,26 @@ import {
 
 const EXPECTED = 'Stop';
 const MARKER = 'blocked by Gemini';
+const FULL_BLOCK_MARKER = "This request was blocked by Gemini's filters.";
+const FULL_BLOCK_SUFFIX = 'policies.google.com/terms/generative-ai/use-policy).';
+const SUBAGENT_MSG_RE = /\[Message\][^\n]*?sender=([^\s]+)[^\n]*?content=([\s\S]+)/;
+
+function isGeminiFilterBlocked(body) {
+  if (typeof body !== 'string') return false;
+  const trimmed = body.trimEnd();
+  if (!trimmed.includes(MARKER)) return false;
+  const tail = trimmed.slice(-460);
+  if (tail.endsWith(FULL_BLOCK_SUFFIX) && tail.includes(FULL_BLOCK_MARKER)) {
+    return true;
+  }
+  if (
+    trimmed.length <= 600 &&
+    (trimmed.endsWith(FULL_BLOCK_MARKER) || trimmed.endsWith("blocked by Gemini's filters"))
+  ) {
+    return true;
+  }
+  return false;
+}
 const SKIP_REASONS = new Set([
   'user_canceled',
   'user_cancelled',
@@ -165,6 +185,40 @@ function extractLastUserInfo(recs) {
       explicitOn: hasExplicitOffload(body),
       explicitOff: hasExplicitOffloadOff(body),
     };
+  }
+  // 无 USER_INPUT 时兼容 invoke_subagent 通过 SYSTEM_MESSAGE [Message] 派单的落盘任务
+  for (let i = recs.length - 1; i >= 0; i -= 1) {
+    const r = recs[i];
+    if (r.type !== 'SYSTEM_MESSAGE') continue;
+    const raw = typeof r.content === 'string' ? r.content : '';
+    if (
+      !raw.includes('[Message]') ||
+      raw.includes('injected by a ') ||
+      raw.includes('[落盘模式]') ||
+      raw.includes('[落盘模式规则已升级') ||
+      raw.includes('[规划精简]') ||
+      raw.includes('Task id "')
+    ) {
+      continue;
+    }
+    const m = SUBAGENT_MSG_RE.exec(raw);
+    if (!m) continue;
+    const sender = String(m[1] || '').trim();
+    if (!sender || sender === 'system' || sender.includes('/task-')) continue;
+    const msgBody = m[2].replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, '').trim();
+    if (!msgBody || msgBody.startsWith('[swarm]')) continue;
+    const dir = extractNoteDir(msgBody);
+    const explicitOn = hasExplicitOffload(msgBody);
+    const explicitOff = hasExplicitOffloadOff(msgBody);
+    if (dir || explicitOn || explicitOff) {
+      return {
+        sig: inputSig(msgBody),
+        dir,
+        body: msgBody,
+        explicitOn,
+        explicitOff,
+      };
+    }
   }
   return { sig: '', dir: '', body: '', explicitOn: false, explicitOff: false };
 }
@@ -396,7 +450,7 @@ function main() {
   const now = Date.now() / 1000;
   const curStep = rec.step_index;
   const body = typeof rec.content === 'string' ? rec.content : '';
-  const isBlocked = body.includes(MARKER) && body.length <= 600;
+  const isBlocked = isGeminiFilterBlocked(body);
 
   if (!isBlocked) {
     const preState = loadState();

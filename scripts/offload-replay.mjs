@@ -319,6 +319,82 @@ function executeFixture(fixture) {
       return;
     }
 
+    if (fixture.kind === 'midstream_block_and_subagent') {
+      const fullSuffix =
+        "This request was blocked by Gemini's filters. They can occasionally trigger by mistake on safe coding, security, or biology-related queries. " +
+        'Please try rephrasing your prompt. You can [send feedback](https://aistudio.google.com/docs/troubleshooting#file-bug) ' +
+        'or read more about [our policies here](https://policies.google.com/terms/generative-ai/use-policy).';
+
+      // 1) 超 600 字节长前缀中段拦截：准确命中续跑
+      const midConv = fixture.midstreamConvId;
+      runHook(NOTICE, { conversationId: midConv, lastUserInput: '/note-offload 长前缀测试' }, sb.env);
+      const midT = join(sb.root, 'r08-midstream.jsonl');
+      const longPrefix = '已完成多模块离线基线核验与差异对比，正在整理构建产物校验摘要并准备落盘汇报。'.repeat(12);
+      assert.equal((longPrefix + fullSuffix).length > 700, true);
+      writeFileSync(midT, `${JSON.stringify({
+        step_index: 42,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-carbon-high',
+        output_tokens: 1157,
+        content: `${longPrefix}${fullSuffix}`,
+      })}\n`, 'utf-8');
+      assert.match(runHook(RETRY, { conversationId: midConv, transcriptPath: midT }, sb.env), /"decision":"continue"/);
+
+      // 2) 正文中顺口提及 blocked by Gemini 但并非官方结尾：绝不误触发
+      writeFileSync(midT, `${JSON.stringify({
+        step_index: 43,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-xhigh',
+        output_tokens: 200,
+        content: '排查完成：历史会话在 step 42 遇到 blocked by Gemini 误拦，现已修复并归档结论。',
+      })}\n`, 'utf-8');
+      assert.equal(runHook(RETRY, { conversationId: midConv, transcriptPath: midT }, sb.env), '{}');
+
+      // 3) invoke_subagent 通过 SYSTEM_MESSAGE [Message] 派单且指定 ~/agy-notes/<ws>/：自动接管续跑
+      const subT = join(sb.root, 'r08-sub-offload.jsonl');
+      writeFileSync(subT, `${[
+        {
+          step_index: 0,
+          type: 'SYSTEM_MESSAGE',
+          content: 'The following system message was injected by a SessionStart hook: [startup snapshot]',
+        },
+        {
+          step_index: 1,
+          type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE> [Message] timestamp=2026-12-01T00:00:00Z sender=parent01-aaaa priority=MESSAGE_PRIORITY_HIGH content=请完成分析并把阶段进展写入 ~/agy-notes/sub-w49/status.md </SYSTEM_MESSAGE>',
+        },
+        {
+          step_index: 15,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-carbon-high',
+          output_tokens: 1200,
+          content: `${longPrefix}${fullSuffix}`,
+        },
+      ].map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf-8');
+      const subOut = runHook(RETRY, { conversationId: fixture.subOffloadConvId, transcriptPath: subT }, sb.env);
+      assert.match(subOut, /"decision":"continue"/);
+      assert.match(subOut, /sub-w49\/turn-1\.md/);
+
+      // 4) 普通未带落盘路径或开关的 invoke_subagent 保持零介入
+      const plainSubT = join(sb.root, 'r08-sub-plain.jsonl');
+      writeFileSync(plainSubT, `${[
+        {
+          step_index: 1,
+          type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE> [Message] timestamp=2026-12-01T00:00:00Z sender=parent01-aaaa priority=MESSAGE_PRIORITY_HIGH content=请只读核查 Makefile 宏定义并返回文本 </SYSTEM_MESSAGE>',
+        },
+        {
+          step_index: 8,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-carbon-high',
+          output_tokens: 900,
+          content: fullSuffix,
+        },
+      ].map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf-8');
+      assert.equal(runHook(RETRY, { conversationId: fixture.subPlainConvId, transcriptPath: plainSubT }, sb.env), '{}');
+      return;
+    }
+
     throw new Error(`未知回放夹具类型: ${fixture.kind}`);
   } finally {
     sb.cleanup();

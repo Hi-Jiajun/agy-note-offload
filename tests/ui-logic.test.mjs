@@ -124,8 +124,13 @@ describe('L1 Sidecar 前端纯逻辑模块 (ui-logic.mjs)', () => {
     assert.equal(validateAliasKey('deadbeef').level, 'warn');
     assert.equal(validateAliasKey('gw-prod').level, 'ok');
     assert.equal(badgeClass('DEAD(max_retry)'), 'err');
+    assert.equal(badgeClass('BLOCKED'), 'err');
     assert.equal(badgeClass('RETRY(1)'), 'warn');
+    assert.equal(badgeClass('WIP'), 'warn');
+    assert.equal(badgeClass('PENDING'), 'warn');
     assert.equal(badgeClass('OK'), 'ok');
+    assert.equal(badgeClass('DONE'), 'ok');
+    assert.equal(badgeClass('-'), 'muted');
     assert.equal(fmtBytes(1536), '1.5 KB');
     assert.equal(maskValue('https://example.com/v1/secret'), 'https://***cret');
     assert.equal(wsNameFromSession({ noteDir: '~/agy-notes/ws-1/' }), 'ws-1');

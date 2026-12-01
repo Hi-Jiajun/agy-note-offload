@@ -776,4 +776,73 @@ describe('hooks 生命周期：按需零污染、Orchestrator 确认、Stop 递�
     }, sb.env), '{}');
     assert.equal(JSON.parse(readFileSync(stateFile, 'utf-8'))['rw-zero-1'], undefined);
   });
+
+  it('长前缀中段 Gemini 拦截准确续跑、正文提及不误触发，且支持 invoke_subagent [Message] 落盘派单', () => {
+    const sb = newSandbox();
+    const transcript = join(sb.root, 'midstream.jsonl');
+    const officialSuffix =
+      "This request was blocked by Gemini's filters. They can occasionally trigger by mistake on safe coding, security, or biology-related queries. " +
+      'Please try rephrasing your prompt. You can [send feedback](https://aistudio.google.com/docs/troubleshooting#file-bug) ' +
+      'or read more about [our policies here](https://policies.google.com/terms/generative-ai/use-policy).';
+
+    runHook(NOTICE, { conversationId: 'mid-1', lastUserInput: '/note-offload 长回复测试' }, sb.env);
+    const prefix = '正在收敛多模块配置并同步核对构建产物校验和，准备输出结构化阶段结论。'.repeat(12);
+    assert.equal((prefix + officialSuffix).length > 700, true);
+    writeTranscript(transcript, [{
+      step_index: 40,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-carbon-high',
+      output_tokens: 1300,
+      content: `${prefix}${officialSuffix}`,
+    }]);
+    assert.match(runHook(RETRY, { conversationId: 'mid-1', transcriptPath: transcript }, sb.env), /\[落盘\]/);
+
+    // 正文中提到 blocked by Gemini（非拦截后缀结尾）不误判
+    writeTranscript(transcript, [{
+      step_index: 41,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      output_tokens: 120,
+      content: '已查明根因：该会话此前命中了 blocked by Gemini 过滤器，目前测试已恢复正常。',
+    }]);
+    assert.equal(runHook(RETRY, { conversationId: 'mid-1', transcriptPath: transcript }, sb.env), '{}');
+
+    // invoke_subagent 通过 SYSTEM_MESSAGE [Message] 携带工作台目录时自动接管
+    const subTranscript = join(sb.root, 'sub-msg.jsonl');
+    writeTranscript(subTranscript, [
+      {
+        step_index: 1,
+        type: 'SYSTEM_MESSAGE',
+        content: '<SYSTEM_MESSAGE> [Message] timestamp=2026-12-01T00:00:00Z sender=ctrl-1111 priority=MESSAGE_PRIORITY_HIGH content=请执行离线审计并将结果写入 ~/agy-notes/sub-audit/status.md </SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-carbon-high',
+        output_tokens: 1500,
+        content: officialSuffix,
+      },
+    ]);
+    const subOut = runHook(RETRY, { conversationId: 'sub-conv-1', transcriptPath: subTranscript }, sb.env);
+    assert.match(subOut, /"decision":"continue"/);
+    assert.match(subOut, /sub-audit\/turn-1\.md/);
+
+    // 普通无落盘指令的 invoke_subagent 零介入
+    const plainSub = join(sb.root, 'sub-plain.jsonl');
+    writeTranscript(plainSub, [
+      {
+        step_index: 1,
+        type: 'SYSTEM_MESSAGE',
+        content: '<SYSTEM_MESSAGE> [Message] timestamp=2026-12-01T00:00:00Z sender=ctrl-1111 priority=MESSAGE_PRIORITY_HIGH content=只读检索符号表后返回简报 </SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-carbon-high',
+        output_tokens: 900,
+        content: officialSuffix,
+      },
+    ]);
+    assert.equal(runHook(RETRY, { conversationId: 'sub-conv-2', transcriptPath: plainSub }, sb.env), '{}');
+  });
 });

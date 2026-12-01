@@ -1,0 +1,8 @@
+{
+  "id": "R08",
+  "title": "长前缀中段 Gemini 过滤拦截精确识别与 invoke_subagent [Message] 落盘接单续跑",
+  "kind": "midstream_block_and_subagent",
+  "midstreamConvId": "r08-mid-1111-2222-3333-444455556666",
+  "subOffloadConvId": "r08-sub-1111-2222-3333-444455556666",
+  "subPlainConvId": "r08-pln-1111-2222-3333-444455556666"
+}

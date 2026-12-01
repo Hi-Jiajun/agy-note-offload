@@ -1,6 +1,6 @@
 # agy-note-offload
 
-面向 **Google Antigravity** 的原生插件（**Note Offload** `v2.2.3`）：集成了**按需双向文件工作台（`task.md` / `status.md` / 连续递增 `turn-N.md`）**、**可编辑配置中心与新版双阶段 `Orchestrator` 兼容**、**落盘会话动态阈值自愈续跑与版本感知规则自动刷新**、**百级工作台增量缓存与逻辑/物理归档**、**黑匣子飞行诊断、快路径剪枝与节流钩子心跳**、以及**可视化侧边栏 Aux Pane 面板**。
+面向 **Google Antigravity** 的原生插件（**Note Offload** `v2.3.0`）：集成了**按需双向文件工作台（`task.md` / `status.md` / 连续递增 `turn-N.md`）**、**可编辑配置中心与新版双阶段 `Orchestrator`/子代理兼容**、**精准中段过滤自愈续跑与版本感知规则自动刷新**、**百级工作台增量缓存、批量逻辑归档与智能状态摘要**、**黑匣子飞行诊断、快路径剪枝与节流钩子心跳**、以及**可视化侧边栏 Aux Pane 面板**。
 
 ## 核心能力
 
@@ -17,7 +17,7 @@
 
 ```text
 note-offload/
-├── package.json                       # 单一版本源（2.2.3）与五环工程脚本
+├── package.json                       # 单一版本源（2.3.0）与五环工程脚本
 ├── AGENTS.md                          # 工程工作区协作与安全隔离规则
 ├── CHANGELOG.md                       # 版本变更记录
 ├── docs/ARCHITECTURE-ROADMAP.md       # L1 架构蓝图与五环自进化路线图
@@ -44,7 +44,7 @@ cd agy-note-offload
 agy plugin install ./plugin
 ```
 
-或下载 GitHub Release 中的 `note-offload-v2.2.3.zip` 解压后运行 `agy plugin install <解压目录>`。
+或下载 GitHub Release 中的 `note-offload-v2.3.0.zip` 解压后运行 `agy plugin install <解压目录>`。
 
 ### 方式二：使用本地安装器（含旧版本数据迁移与可选 CLI 软链）
 
@@ -68,6 +68,7 @@ node plugin/scripts/agynote.mjs init my-task ./spec.md
 node plugin/scripts/agynote.mjs status --dead --filter my-task --json
 node plugin/scripts/agynote.mjs show my-task
 node plugin/scripts/agynote.mjs archive my-task           # 默认逻辑归档（不移目录不断链；加 --move 可移入 _archive/）
+node plugin/scripts/agynote.mjs archive --older-than 7d --dry-run  # 批量归档预演（支持 --prefix / --move / --json）
 node plugin/scripts/agynote.mjs unarchive my-task
 node plugin/scripts/agynote.mjs reset <会话ID或前缀>
 node plugin/scripts/agynote.mjs clean

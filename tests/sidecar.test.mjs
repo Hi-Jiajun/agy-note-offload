@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -320,6 +320,37 @@ describe('Sidecar 后端契约（实测 sidecar_sdk）与前端安全检查', ()
       assert.equal(snapArch.workspaces[0].archived, true);
 
       await reqJson(base, token, 'POST', '/api/workspace/archive', { workspace: 'ws1', archived: false });
+
+      // 批量逻辑归档 API (/api/workspace/archive-batch) 与体积/过期目录统计
+      const staleWs = join(sb.noteRoot, 'stale-ws-old');
+      mkdirSync(staleWs, { recursive: true });
+      writeFileSync(join(staleWs, 'status.md'), '# Status: stale-ws-old (COMPLETED)\n', 'utf-8');
+      const tenDaysAgo = new Date(Date.now() - 10 * 24 * 3600 * 1000);
+      utimesSync(join(staleWs, 'status.md'), tenDaysAgo, tenDaysAgo);
+      utimesSync(staleWs, tenDaysAgo, tenDaysAgo);
+
+      const snapStale = JSON.parse((await reqJson(base, token, 'POST', '/api/snapshot', {})).text);
+      assert.equal(snapStale.staleWorkspaceCount7d, 1);
+      const staleItem = snapStale.workspaces.find((w) => w.name === 'stale-ws-old');
+      assert.equal(staleItem.health, 'DONE');
+      assert.equal(staleItem.totalBytes > 0, true);
+
+      const batchDry = JSON.parse((await reqJson(base, token, 'POST', '/api/workspace/archive-batch', {
+        olderThanDays: 7,
+        dryRun: true,
+      })).text);
+      assert.equal(batchDry.count, 1);
+      assert.equal(batchDry.dryRun, true);
+
+      const batchExec = JSON.parse((await reqJson(base, token, 'POST', '/api/workspace/archive-batch', {
+        olderThanDays: 7,
+        move: false,
+      })).text);
+      assert.equal(batchExec.count, 1);
+      assert.deepEqual(batchExec.archived, ['stale-ws-old']);
+      const snapAfterBatch = JSON.parse((await reqJson(base, token, 'POST', '/api/snapshot', {})).text);
+      assert.equal(snapAfterBatch.staleWorkspaceCount7d, 0);
+      assert.equal(snapAfterBatch.archivedCount, 1);
 
       // 一键重置配置中心默认
       const resetCfgRes = JSON.parse((await reqJson(base, token, 'POST', '/api/config/reset', {})).text);

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import { addAliasStrict, hasConfiguredAliases, upsertAlias } from '../plugin/lib/aliases.mjs';
-import { archiveWorkspace, loadArchivedMap, unarchiveWorkspace } from '../plugin/lib/archive.mjs';
+import { archiveWorkspace, archiveWorkspacesBatch, loadArchivedMap, parseOlderThanDays, unarchiveWorkspace } from '../plugin/lib/archive.mjs';
 import { DEFAULT_CONFIG, loadConfig, resetConfig, saveConfig } from '../plugin/lib/config.mjs';
 import { detectConflicts, isActiveControlTowerController, isControlTowerHandoverPrompt } from '../plugin/lib/conflicts.mjs';
 import { withFileLockSync } from '../plugin/lib/lock.mjs';
@@ -18,7 +18,9 @@ import {
   extractNoteDir,
   hasExplicitOffload,
   hasExplicitOffloadOff,
+  inferWorkspaceStatus,
   nextTurnIndex,
+  readStatusSummary,
 } from '../plugin/lib/workspace.mjs';
 import { createSandbox } from './helpers/sandbox.mjs';
 
@@ -147,6 +149,72 @@ describe('core 共享内核：路径隔离、配置可选项、冲突检测、�
     assert.equal(restoreRes.restoredFromMove, true);
     assert.equal(existsSync(join(ws2, 'status.md')), true);
     assert.equal(existsSync(join(sb.noteRoot, '_archive', 'ws-physical')), false);
+
+    // 批量归档：dryRun 预演、前缀过滤、跳过近期活跃绑定会话及无损逻辑归档
+    assert.equal(parseOlderThanDays('7d'), 7);
+    assert.equal(parseOlderThanDays(14), 14);
+    assert.throws(() => parseOlderThanDays('0d'), /1\.\.3650/);
+
+    const oldA = join(sb.noteRoot, 'old-w1');
+    const oldB = join(sb.noteRoot, 'old-active');
+    const freshC = join(sb.noteRoot, 'fresh-w1');
+    for (const d of [oldA, oldB, freshC]) {
+      mkdirSync(d, { recursive: true });
+      writeFileSync(join(d, 'status.md'), 'DONE\n', 'utf-8');
+    }
+    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 3600 * 1000);
+    utimesSync(join(oldA, 'status.md'), tenDaysAgo, tenDaysAgo);
+    utimesSync(oldA, tenDaysAgo, tenDaysAgo);
+    utimesSync(join(oldB, 'status.md'), tenDaysAgo, tenDaysAgo);
+    utimesSync(oldB, tenDaysAgo, tenDaysAgo);
+    saveState({
+      'active-conv-1': { note_dir: '~/agy-notes/old-active', offload_mode: true, ts: Date.now() / 1000 },
+    }, sb.env);
+
+    const dry = archiveWorkspacesBatch({ olderThanDays: '7d', prefix: 'old-', dryRun: true, env: sb.env });
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.count, 1);
+    assert.equal(dry.matched[0].name, 'old-w1');
+    assert.equal(Boolean(loadArchivedMap(sb.env)['old-w1']), false);
+
+    const execRes = archiveWorkspacesBatch({ olderThanDays: 7, prefix: 'old-', move: false, env: sb.env });
+    assert.equal(execRes.count, 1);
+    assert.deepEqual(execRes.archived, ['old-w1']);
+    assert.equal(Boolean(loadArchivedMap(sb.env)['old-w1']), true);
+    assert.equal(existsSync(join(oldA, 'status.md')), true);
+  });
+
+  it('readStatusSummary 与 inferWorkspaceStatus 精准跳过元信息行并推断未绑定工作台状态', () => {
+    const sb = newSandbox();
+    const ws1 = join(sb.noteRoot, 'swarm-done');
+    const ws2 = join(sb.noteRoot, 'swarm-bare-done');
+    const ws3 = join(sb.noteRoot, 'swarm-blocked');
+    const ws4 = join(sb.noteRoot, 'swarm-wip');
+    for (const d of [ws1, ws2, ws3, ws4]) mkdirSync(d, { recursive: true });
+
+    writeFileSync(
+      join(ws1, 'status.md'),
+      '# Status: `w49f-t6` -> `v2.1 R8` (COMPLETED - ALL GATES PASS)\n\n- **Mode**: 100% Pure Offline\n- **Work Directory**: /tmp/demo\n- TOTAL_FAILS == 0\n',
+      'utf-8',
+    );
+    assert.match(readStatusSummary(ws1), /w49f-t6/);
+    assert.doesNotMatch(readStatusSummary(ws1), /Mode/);
+    assert.equal(inferWorkspaceStatus(ws1), 'DONE');
+
+    writeFileSync(
+      join(ws2, 'status.md'),
+      'DONE\nCompleted at 2026-11-30T07:24+08:00:\n- Phase 1: 5/5 Fastboot sentinels PASS\n',
+      'utf-8',
+    );
+    assert.match(readStatusSummary(ws2), /^DONE: Phase 1:/);
+    assert.equal(inferWorkspaceStatus(ws2), 'DONE');
+
+    writeFileSync(join(ws3, 'status.md'), '# 进度\n- 当前状态：已阻断（缺少设备锁）\n', 'utf-8');
+    assert.equal(inferWorkspaceStatus(ws3), 'BLOCKED');
+
+    writeFileSync(join(ws4, 'status.md'), '# 进度\n- 正在推进测试\n', 'utf-8');
+    assert.equal(inferWorkspaceStatus(ws4, { done: 1, total: 3 }), 'WIP');
+    assert.equal(inferWorkspaceStatus(ws4, { done: 3, total: 3 }), 'DONE');
   });
 
   it('文件锁自动清理已退出 PID 的死锁残留', () => {

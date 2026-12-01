@@ -7,15 +7,32 @@
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadArchivedMap } from '../plugin/lib/archive.mjs';
 import { readFlightEvents, sanitizeLogString, summarizeFlightEvents } from '../plugin/lib/logger.mjs';
 import { getBrainDirs, getDataDir, getLogPath, getNoteRoot, getStatePath } from '../plugin/lib/paths.mjs';
-import { IGNORED_CONV_IDS } from '../plugin/lib/state.mjs';
-import { isWorkspaceFileCandidate, wsNameFromEntry } from '../plugin/lib/workspace.mjs';
+import { IGNORED_CONV_IDS, TTL_SEC } from '../plugin/lib/state.mjs';
+import { hasExplicitOffload, isWorkspaceFileCandidate, wsNameFromEntry } from '../plugin/lib/workspace.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TAIL_BYTES = 262_144;
 const LARGE_FILE_BYTES = 512 * 1024;
 const MAX_TRANSCRIPTS = 25;
+const FULL_BLOCK_MARKER = "This request was blocked by Gemini's filters.";
+const FULL_BLOCK_SUFFIX = 'policies.google.com/terms/generative-ai/use-policy).';
+
+function isGeminiFilterBlocked(body) {
+  if (typeof body !== 'string') return false;
+  const trimmed = body.trimEnd();
+  if (!trimmed.includes('blocked by Gemini')) return false;
+  const tail = trimmed.slice(-460);
+  if (tail.endsWith(FULL_BLOCK_SUFFIX) && tail.includes(FULL_BLOCK_MARKER)) {
+    return true;
+  }
+  return (
+    trimmed.length <= 600 &&
+    (trimmed.endsWith(FULL_BLOCK_MARKER) || trimmed.endsWith("blocked by Gemini's filters"))
+  );
+}
 
 function readTailText(filePath, maxBytes = TAIL_BYTES) {
   let fd = -1;
@@ -69,34 +86,30 @@ function scanHookLog(logPath) {
 }
 
 function scanState(statePath, env) {
+  const emptyResult = {
+    totalEntries: 0,
+    expiredEntries: 0,
+    offloadActive: 0,
+    deadCount: 0,
+    orchConfirmedCount: 0,
+    fileNoteDirAnomalies: 0,
+    multiSessionWorkspaces: 0,
+    maxSessionsPerWorkspace: 0,
+  };
   if (!existsSync(statePath)) {
-    return {
-      totalEntries: 0,
-      offloadActive: 0,
-      deadCount: 0,
-      orchConfirmedCount: 0,
-      fileNoteDirAnomalies: 0,
-      multiSessionWorkspaces: 0,
-      maxSessionsPerWorkspace: 0,
-    };
+    return emptyResult;
   }
   let raw = {};
   try {
     raw = JSON.parse(readFileSync(statePath, 'utf-8'));
   } catch {
-    return {
-      totalEntries: 0,
-      offloadActive: 0,
-      deadCount: 0,
-      orchConfirmedCount: 0,
-      fileNoteDirAnomalies: 0,
-      multiSessionWorkspaces: 0,
-      maxSessionsPerWorkspace: 0,
-    };
+    return emptyResult;
   }
   const noteRoot = getNoteRoot(env);
+  const nowSec = Date.now() / 1000;
   const wsCounts = new Map();
   let totalEntries = 0;
+  let expiredEntries = 0;
   let offloadActive = 0;
   let deadCount = 0;
   let orchConfirmedCount = 0;
@@ -104,6 +117,11 @@ function scanState(statePath, env) {
 
   for (const [cid, entry] of Object.entries(raw || {})) {
     if (!entry || typeof entry !== 'object' || IGNORED_CONV_IDS.has(cid)) continue;
+    const ts = Number(entry.ts || 0);
+    if (nowSec - ts >= TTL_SEC) {
+      expiredEntries += 1;
+      continue;
+    }
     totalEntries += 1;
     if (entry.offload_mode) offloadActive += 1;
     if (entry.dead) deadCount += 1;
@@ -128,6 +146,7 @@ function scanState(statePath, env) {
 
   return {
     totalEntries,
+    expiredEntries,
     offloadActive,
     deadCount,
     orchConfirmedCount,
@@ -137,10 +156,12 @@ function scanState(statePath, env) {
   };
 }
 
-function scanNoteRoot(noteRoot) {
+function scanNoteRoot(noteRoot, archivedMap = {}) {
   if (!existsSync(noteRoot)) {
     return {
       workspaceDirs: 0,
+      activeWorkspaceDirs: 0,
+      archivedWorkspaceDirs: 0,
       emptyDirs: 0,
       missingStatusDirs: 0,
       largeFiles: 0,
@@ -148,6 +169,8 @@ function scanNoteRoot(noteRoot) {
     };
   }
   let workspaceDirs = 0;
+  let activeWorkspaceDirs = 0;
+  let archivedWorkspaceDirs = 0;
   let emptyDirs = 0;
   let missingStatusDirs = 0;
   let largeFiles = 0;
@@ -168,6 +191,10 @@ function scanNoteRoot(noteRoot) {
     }
     if (!ent.isDirectory() || ent.name === '_archive') continue;
     workspaceDirs += 1;
+    const isArchived = Boolean(archivedMap[ent.name]);
+    if (isArchived) archivedWorkspaceDirs += 1;
+    else activeWorkspaceDirs += 1;
+
     let items = [];
     try {
       items = readdirSync(full, { withFileTypes: true });
@@ -175,7 +202,7 @@ function scanNoteRoot(noteRoot) {
       continue;
     }
     if (items.length === 0) {
-      emptyDirs += 1;
+      if (!isArchived) emptyDirs += 1;
       continue;
     }
     let hasStatus = false;
@@ -190,11 +217,13 @@ function scanNoteRoot(noteRoot) {
         // ignore
       }
     }
-    if (!hasStatus) missingStatusDirs += 1;
+    if (!hasStatus && !isArchived) missingStatusDirs += 1;
   }
 
   return {
     workspaceDirs,
+    activeWorkspaceDirs,
+    archivedWorkspaceDirs,
     emptyDirs,
     missingStatusDirs,
     largeFiles,
@@ -232,6 +261,7 @@ function scanRecentTranscripts(env, days = 7) {
   let sessionsScanned = 0;
   let offloadSessions = 0;
   let filterBlockSteps = 0;
+  let claudeSafetyBlocks = 0;
   for (const item of picked) {
     const raw = readTailText(item.path, TAIL_BYTES);
     if (!raw) continue;
@@ -239,8 +269,31 @@ function scanRecentTranscripts(env, days = 7) {
     let sawOffload = false;
     for (const line of raw.split(/\r?\n/)) {
       if (!line.startsWith('{')) continue;
-      if (line.includes('/note-offload') || line.includes('[落盘模式]')) sawOffload = true;
-      if (line.includes('blocked by Gemini')) filterBlockSteps += 1;
+      if (
+        !line.includes('/note-offload') &&
+        !line.includes('[落盘模式') &&
+        !line.includes('blocked by Gemini') &&
+        !line.includes('blocked by content safety filters')
+      ) {
+        continue;
+      }
+      let rec;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!rec || typeof rec !== 'object') continue;
+      const content = typeof rec.content === 'string' ? rec.content : '';
+      if (rec.type === 'USER_INPUT' && hasExplicitOffload(content)) {
+        sawOffload = true;
+      } else if (rec.type === 'SYSTEM_MESSAGE' && (content.includes('[落盘模式]') || content.includes('[落盘模式规则已升级'))) {
+        sawOffload = true;
+      } else if (rec.type === 'PLANNER_RESPONSE' && isGeminiFilterBlocked(content)) {
+        filterBlockSteps += 1;
+      } else if (rec.type === 'ERROR_MESSAGE' && /blocked by content safety filters/i.test(content)) {
+        claudeSafetyBlocks += 1;
+      }
     }
     if (sawOffload) offloadSessions += 1;
   }
@@ -249,6 +302,7 @@ function scanRecentTranscripts(env, days = 7) {
     sessionsScanned,
     offloadSessions,
     filterBlockSteps,
+    claudeSafetyBlocks,
   };
 }
 
@@ -264,8 +318,9 @@ export function runMiner({ env = process.env, dataDir = '', noteRoot = '', days 
   const flight = summarizeFlightEvents(resolvedDataDir, { windowMs: days * 24 * 3600 * 1000 });
   const recentFlight = readFlightEvents(resolvedDataDir, { limit: 200, sinceMs: Date.now() - days * 24 * 3600 * 1000 });
   const hookLog = scanHookLog(getLogPath(effectiveEnv));
+  const archivedMap = loadArchivedMap(effectiveEnv);
   const state = scanState(getStatePath(effectiveEnv), effectiveEnv);
-  const workspaces = scanNoteRoot(resolvedNoteRoot);
+  const workspaces = scanNoteRoot(resolvedNoteRoot, archivedMap);
   const transcripts = scanRecentTranscripts(effectiveEnv, days);
 
   const proposals = [];
@@ -310,12 +365,12 @@ export function runMiner({ env = process.env, dataDir = '', noteRoot = '', days 
       metric: workspaces.emptyDirs,
     });
   }
-  if (workspaces.workspaceDirs >= 80) {
+  if (workspaces.activeWorkspaceDirs >= 80) {
     proposals.push({
       priority: 'P1',
       code: 'large_workspace_scale',
-      summary: `当前工作台目录规模达 ${workspaces.workspaceDirs} 个，建议归档历史工作台并启用 Sidecar 增量缓存`,
-      metric: workspaces.workspaceDirs,
+      summary: `当前未归档活跃工作台目录达 ${workspaces.activeWorkspaceDirs} 个（总计 ${workspaces.workspaceDirs} 个，已归档 ${workspaces.archivedWorkspaceDirs} 个），建议运行 agynote archive --older-than 7d 逻辑归档历史工作台`,
+      metric: workspaces.activeWorkspaceDirs,
     });
   }
   if (state.multiSessionWorkspaces > 0) {
@@ -384,10 +439,10 @@ if (isMain) {
       `追踪状态: entries=${report.state.totalEntries}, activeOffload=${report.state.offloadActive}, dead=${report.state.deadCount}, multiSessionWs=${report.state.multiSessionWorkspaces}\n`,
     );
     process.stdout.write(
-      `工作台健康: dirs=${report.workspaces.workspaceDirs}, empty=${report.workspaces.emptyDirs}, missingStatus=${report.workspaces.missingStatusDirs}, largeFiles=${report.workspaces.largeFiles}, rootFiles=${report.workspaces.standaloneRootFiles}\n`,
+      `工作台健康: dirs=${report.workspaces.workspaceDirs} (active=${report.workspaces.activeWorkspaceDirs}, archived=${report.workspaces.archivedWorkspaceDirs}), empty=${report.workspaces.emptyDirs}, missingStatus=${report.workspaces.missingStatusDirs}, largeFiles=${report.workspaces.largeFiles}, rootFiles=${report.workspaces.standaloneRootFiles}\n`,
     );
     process.stdout.write(
-      `近端会话抽样: scanned=${report.transcripts.sessionsScanned}, offload=${report.transcripts.offloadSessions}, filterBlocks=${report.transcripts.filterBlockSteps}\n`,
+      `近端会话抽样: scanned=${report.transcripts.sessionsScanned}, offload=${report.transcripts.offloadSessions}, filterBlocks=${report.transcripts.filterBlockSteps}, claudeBlocks=${report.transcripts.claudeSafetyBlocks}\n`,
     );
     if (report.proposals.length === 0) {
       process.stdout.write('改进提案: 当前运行健康，无待处理异常提案。\n');

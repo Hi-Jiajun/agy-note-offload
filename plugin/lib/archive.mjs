@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { atomicWriteSync, withFileLockSync } from './lock.mjs';
 import { appendFlightEvent } from './logger.mjs';
 import { ensureDataDir, getArchiveLockPath, getArchivePath, getNoteRoot, shortPath } from './paths.mjs';
-import { assertOwnedSubpath, RESERVED_WS_NAMES, WS_NAME_RE } from './workspace.mjs';
+import { IGNORED_CONV_IDS, loadState } from './state.mjs';
+import { assertOwnedSubpath, RESERVED_WS_NAMES, WS_NAME_RE, wsNameFromEntry } from './workspace.mjs';
 
 export const ARCHIVE_DIR_NAME = '_archive';
 
@@ -174,5 +175,194 @@ export function unarchiveWorkspace(name, { env = process.env } = {}) {
     archived: false,
     restoredFromMove,
     path: shortPath(dstDir, env),
+  };
+}
+
+/**
+ * 解析天数阈值参数（如 "7d"、"14"、7），范围 1..3650 天。
+ * @param {string | number} raw
+ * @returns {number}
+ */
+export function parseOlderThanDays(raw) {
+  const text = String(raw ?? '').trim();
+  const m = /^(\d+)[dD]?$/.exec(text);
+  if (!m) {
+    const err = new Error(`无效的天数参数（应为正整数或如 7d）: ${raw}`);
+    err.status = 400;
+    throw err;
+  }
+  const days = Number.parseInt(m[1], 10);
+  if (!Number.isInteger(days) || days < 1 || days > 3650) {
+    const err = new Error(`天数阈值需在 1..3650 之间: ${raw}`);
+    err.status = 400;
+    throw err;
+  }
+  return days;
+}
+
+/**
+ * 按最后修改时间批量归档历史工作台：默认安全逻辑归档（不移动磁盘目录，保留原路径不断链），
+ * 自动跳过已归档目录与阈值窗口内仍有活跃会话绑定的工作台，支持 dryRun 预览与 prefix 过滤。
+ * @param {{ olderThanDays?: number | string, prefix?: string, move?: boolean, dryRun?: boolean, env?: NodeJS.ProcessEnv }} [options]
+ */
+export function archiveWorkspacesBatch({
+  olderThanDays = 7,
+  prefix = '',
+  move = false,
+  dryRun = false,
+  env = process.env,
+} = {}) {
+  const days = parseOlderThanDays(olderThanDays);
+  const cleanPrefix = String(prefix || '').trim();
+  if (cleanPrefix && !/^[A-Za-z0-9._-]{1,64}$/.test(cleanPrefix)) {
+    const err = new Error(`前缀参数非法: ${cleanPrefix}`);
+    err.status = 400;
+    throw err;
+  }
+
+  const noteRoot = getNoteRoot(env);
+  if (!existsSync(noteRoot)) {
+    return {
+      ok: true,
+      dryRun: Boolean(dryRun),
+      olderThanDays: days,
+      prefix: cleanPrefix,
+      move: Boolean(move),
+      count: 0,
+      totalBytes: 0,
+      archived: [],
+      matched: [],
+      skipped: [],
+    };
+  }
+
+  const cutoffMs = Date.now() - days * 24 * 3600 * 1000;
+  const archivedMap = loadArchivedMap(env);
+  const state = loadState(env);
+  const activeWs = new Set();
+  for (const [cid, entry] of Object.entries(state)) {
+    if (!entry || typeof entry !== 'object' || IGNORED_CONV_IDS.has(cid)) continue;
+    const tsMs = Number(entry.ts || 0) * 1000;
+    if (tsMs >= cutoffMs) {
+      activeWs.add(wsNameFromEntry(cid, entry, env));
+    }
+  }
+
+  const matched = [];
+  for (const ent of readdirSync(noteRoot, { withFileTypes: true })) {
+    if (!ent.isDirectory() || RESERVED_WS_NAMES.has(ent.name.toLowerCase())) continue;
+    if (!WS_NAME_RE.test(ent.name)) continue;
+    if (archivedMap[ent.name]) continue;
+    if (activeWs.has(ent.name)) continue;
+    if (cleanPrefix && !ent.name.startsWith(cleanPrefix)) continue;
+
+    const full = join(noteRoot, ent.name);
+    let dirStat;
+    try {
+      if (lstatSync(full).isSymbolicLink()) continue;
+      dirStat = statSync(full);
+    } catch {
+      continue;
+    }
+
+    let latestMtimeMs = dirStat.mtimeMs;
+    let totalBytes = 0;
+    try {
+      for (const child of readdirSync(full, { withFileTypes: true })) {
+        if (!child.isFile()) continue;
+        try {
+          const cst = statSync(join(full, child.name));
+          totalBytes += cst.size;
+          if (cst.mtimeMs > latestMtimeMs) latestMtimeMs = cst.mtimeMs;
+        } catch {
+          // 忽略单文件 stat 异常
+        }
+      }
+    } catch {
+      continue;
+    }
+
+    if (latestMtimeMs < cutoffMs) {
+      matched.push({
+        name: ent.name,
+        updatedAtMs: Math.round(latestMtimeMs),
+        totalBytes,
+      });
+    }
+  }
+
+  matched.sort((a, b) => a.updatedAtMs - b.updatedAtMs);
+  const matchedBytes = matched.reduce((sum, item) => sum + item.totalBytes, 0);
+
+  if (dryRun || matched.length === 0) {
+    return {
+      ok: true,
+      dryRun: Boolean(dryRun),
+      olderThanDays: days,
+      prefix: cleanPrefix,
+      move: Boolean(move),
+      count: matched.length,
+      totalBytes: matchedBytes,
+      archived: [],
+      matched,
+      skipped: [],
+    };
+  }
+
+  const archiveRoot = assertOwnedSubpath(noteRoot, join(noteRoot, ARCHIVE_DIR_NAME));
+  const archivedNames = [];
+  const skipped = [];
+  let archivedBytes = 0;
+
+  for (const item of matched) {
+    const srcDir = assertOwnedSubpath(noteRoot, join(noteRoot, item.name));
+    if (move) {
+      const movedDir = assertOwnedSubpath(archiveRoot, join(archiveRoot, item.name));
+      if (existsSync(movedDir)) {
+        skipped.push({ name: item.name, reason: 'target_exists' });
+        continue;
+      }
+      mkdirSync(archiveRoot, { recursive: true });
+      renameSync(srcDir, movedDir);
+    }
+    archivedNames.push(item.name);
+    archivedBytes += item.totalBytes;
+  }
+
+  if (archivedNames.length > 0) {
+    const archivedAt = new Date().toISOString();
+    withArchiveLock(() => {
+      const map = readRawArchiveMap(env);
+      for (const wsName of archivedNames) {
+        map[wsName] = { archivedAt, moved: Boolean(move) };
+      }
+      atomicWriteSync(getArchivePath(env), `${JSON.stringify(map, null, 2)}\n`);
+    }, env);
+
+    appendFlightEvent(env, {
+      level: 'info',
+      source: 'archive',
+      event: 'batch_archive',
+      message: `批量归档 ${archivedNames.length} 个超过 ${days} 天的工作台`,
+      detail: {
+        count: archivedNames.length,
+        olderThanDays: days,
+        prefix: cleanPrefix,
+        move: Boolean(move),
+      },
+    });
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    olderThanDays: days,
+    prefix: cleanPrefix,
+    move: Boolean(move),
+    count: archivedNames.length,
+    totalBytes: archivedBytes,
+    archived: archivedNames,
+    matched,
+    skipped,
   };
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { archiveWorkspace } from '../plugin/lib/archive.mjs';
 import { appendFlightEvent } from '../plugin/lib/logger.mjs';
 import { runDoctor } from '../scripts/offload-doctor.mjs';
 import { runMiner } from '../scripts/offload-miner.mjs';
@@ -28,7 +29,10 @@ describe('五环自进化工程基座 (Miner / Skill Eval / Doctor / Snapshot Ro
     const sb = newSandbox();
     mkdirSync(join(sb.noteRoot, 'empty-ws'), { recursive: true });
     mkdirSync(join(sb.noteRoot, 'active-ws'), { recursive: true });
+    mkdirSync(join(sb.noteRoot, 'arch-ws'), { recursive: true });
     writeFileSync(join(sb.noteRoot, 'active-ws', 'status.md'), '# ok\n', 'utf-8');
+    writeFileSync(join(sb.noteRoot, 'arch-ws', 'status.md'), '# archived\n', 'utf-8');
+    archiveWorkspace('arch-ws', { move: false, env: sb.env });
     writeFileSync(join(sb.noteRoot, 'handover-20261124.md'), '# standalone\n', 'utf-8');
     writeFileSync(
       join(sb.dataDir, '.filter-retry-state.json'),
@@ -36,7 +40,19 @@ describe('五环自进化工程基座 (Miner / Skill Eval / Doctor / Snapshot Ro
         c1: { offload_mode: true, note_dir: '~/agy-notes/active-ws', ts: Date.now() / 1000 },
         c2: { offload_mode: true, note_dir: '~/agy-notes/active-ws', ts: Date.now() / 1000 },
         c3: { note_dir: '~/agy-notes/handover-20261124.md', ts: Date.now() / 1000 },
+        c_expired: { offload_mode: true, note_dir: '~/agy-notes/active-ws', ts: Date.now() / 1000 - 10 * 24 * 3600 },
       }),
+      'utf-8',
+    );
+    const brainLogDir = join(sb.brainDirs[0], 'conv-mine-1', '.system_generated', 'logs');
+    mkdirSync(brainLogDir, { recursive: true });
+    writeFileSync(
+      join(brainLogDir, 'transcript.jsonl'),
+      `${[
+        { step_index: 1, type: 'PLANNER_RESPONSE', content: '本文只是在讨论 blocked by Gemini 现象，不应计入拦截次数。' },
+        { step_index: 2, type: 'PLANNER_RESPONSE', content: "This request was blocked by Gemini's filters." },
+        { step_index: 3, type: 'ERROR_MESSAGE', content: 'Error: A response attempt was blocked by content safety filters' },
+      ].map((r) => JSON.stringify(r)).join('\n')}\n`,
       'utf-8',
     );
     appendFlightEvent(sb.dataDir, {
@@ -48,9 +64,15 @@ describe('五环自进化工程基座 (Miner / Skill Eval / Doctor / Snapshot Ro
 
     const report = runMiner({ env: sb.env, dataDir: sb.dataDir, noteRoot: sb.noteRoot });
     assert.equal(report.workspaces.emptyDirs, 1);
+    assert.equal(report.workspaces.activeWorkspaceDirs, 2);
+    assert.equal(report.workspaces.archivedWorkspaceDirs, 1);
     assert.equal(report.workspaces.standaloneRootFiles, 1);
+    assert.equal(report.state.totalEntries, 3);
+    assert.equal(report.state.expiredEntries, 1);
     assert.equal(report.state.multiSessionWorkspaces, 1);
     assert.equal(report.state.fileNoteDirAnomalies, 1);
+    assert.equal(report.transcripts.filterBlockSteps, 1);
+    assert.equal(report.transcripts.claudeSafetyBlocks, 1);
     const codes = new Set(report.proposals.map((p) => p.code));
     assert.equal(codes.has('flight_errors_detected'), true);
     assert.equal(codes.has('empty_workspaces'), true);

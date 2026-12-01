@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import { deleteAlias, hasConfiguredAliases, readAliases, upsertAlias } from '../../lib/aliases.mjs';
-import { archiveWorkspace, loadArchivedMap, unarchiveWorkspace } from '../../lib/archive.mjs';
+import { archiveWorkspace, archiveWorkspacesBatch, loadArchivedMap, unarchiveWorkspace } from '../../lib/archive.mjs';
 import { loadConfig, resetConfig, saveConfig } from '../../lib/config.mjs';
 import { detectConflicts } from '../../lib/conflicts.mjs';
 import { atomicWriteSync } from '../../lib/lock.mjs';
@@ -38,6 +38,7 @@ import {
   EDITABLE_FILES,
   FILE_NAME_RE,
   formatNow,
+  inferWorkspaceStatus,
   isConfirmEditableFile,
   readStatusSummary,
   RESERVED_WS_NAMES,
@@ -171,23 +172,37 @@ function scanWorkspaceCached(wsDir, dirStat) {
   let files;
   let empty;
   let turnInfo;
+  let totalBytes;
   let cacheHit = false;
 
   if (cached && cached.dirMtimeMs === dirMtimeMs) {
     files = cached.files;
     empty = cached.empty;
     turnInfo = cached.turnInfo;
+    totalBytes = Number(cached.totalBytes || 0);
     cacheHit = true;
   } else {
-    empty = isDirEmpty(wsDir);
     let rawFiles = [];
+    let allEntries = [];
+    totalBytes = 0;
     try {
-      rawFiles = readdirSync(wsDir, { withFileTypes: true })
-        .filter((f) => f.isFile() && FILE_NAME_RE.test(f.name))
-        .map((f) => f.name);
+      allEntries = readdirSync(wsDir, { withFileTypes: true });
+      for (const f of allEntries) {
+        if (!f.isFile()) continue;
+        try {
+          totalBytes += statSync(join(wsDir, f.name)).size;
+        } catch {
+          // 忽略单文件统计异常
+        }
+        if (FILE_NAME_RE.test(f.name)) {
+          rawFiles.push(f.name);
+        }
+      }
     } catch {
+      allEntries = [];
       rawFiles = [];
     }
+    empty = allEntries.length === 0;
     files = sortWorkspaceFiles(rawFiles);
     turnInfo = summarizeTurns(files);
   }
@@ -203,6 +218,9 @@ function scanWorkspaceCached(wsDir, dirStat) {
   const summary = (cacheHit && cached.statusSig === statusSig)
     ? cached.summary
     : (hasStatus ? readStatusSummary(wsDir, 120) : '');
+  const inferredStatus = (cacheHit && cached.statusSig === statusSig && cached.taskSig === taskSig)
+    ? cached.inferredStatus
+    : inferWorkspaceStatus(wsDir, taskProgress);
 
   let latestMtimeMs = dirStat.mtimeMs;
   if (cacheHit && cached.taskSig === taskSig && cached.statusSig === statusSig) {
@@ -233,10 +251,12 @@ function scanWorkspaceCached(wsDir, dirStat) {
     hasTask,
     hasStatus,
     turnInfo,
+    totalBytes,
     taskSig,
     statusSig,
     taskProgress,
     summary,
+    inferredStatus,
     latestMtimeMs,
   };
   wsScanCache.set(wsDir, record);
@@ -285,8 +305,11 @@ function buildSnapshot(activeConvId) {
 
   const workspaces = [];
   const seenWsDirs = new Set();
+  const staleCutoffMs = Date.now() - 7 * 24 * 3600 * 1000;
   let emptyWorkspaceCount = 0;
   let archivedCount = 0;
+  let staleWorkspaceCount7d = 0;
+  let staleWorkspaceBytes7d = 0;
   let cacheHits = 0;
   let cacheMisses = 0;
 
@@ -334,12 +357,20 @@ function buildSnapshot(activeConvId) {
         };
       });
 
+      const updatedAtMs = Math.round(scanned.latestMtimeMs);
+      const hasRecentBoundSession = boundSessions.some((s) => Number(s.updatedAtMs || 0) >= staleCutoffMs);
+      if (!isArchived && !hasRecentBoundSession && updatedAtMs < staleCutoffMs) {
+        staleWorkspaceCount7d += 1;
+        staleWorkspaceBytes7d += Number(scanned.totalBytes || 0);
+      }
+
       workspaces.push({
         name: ent.name,
         shortPath: shortPath(wsDir),
         absPath: wsDir,
         fileCount: scanned.files.length,
         files: scanned.files,
+        totalBytes: Number(scanned.totalBytes || 0),
         hasTask: scanned.hasTask,
         hasStatus: scanned.hasStatus,
         taskProgress: scanned.taskProgress,
@@ -349,12 +380,12 @@ function buildSnapshot(activeConvId) {
         isEmpty: scanned.empty,
         archived: isArchived,
         archivedAt: archInfo?.archivedAt || '',
-        updatedAtMs: Math.round(scanned.latestMtimeMs),
+        updatedAtMs,
         boundConvId: bound ? bound.cid : '',
         boundConvShort: bound ? bound.cid.slice(0, 8) : '',
         boundSessions,
         sessionCount: boundSessions.length,
-        health: bound ? sessionHealth(bound.entry, nowSec, retryWindowSec) : '-',
+        health: bound ? sessionHealth(bound.entry, nowSec, retryWindowSec) : (scanned.inferredStatus || '-'),
         step: bound?.entry?.step ?? null,
         summary: scanned.summary,
       });
@@ -377,6 +408,8 @@ function buildSnapshot(activeConvId) {
     aliasesIsExample: !hasRealAliases && aliases.length > 0,
     emptyWorkspaceCount,
     archivedCount,
+    staleWorkspaceCount7d,
+    staleWorkspaceBytes7d,
     cacheStats: { hits: cacheHits, misses: cacheMisses },
     conflicts,
     workspaces,
@@ -625,6 +658,18 @@ jsonApi('/api/workspace/archive', (data) => {
     ? archiveWorkspace(wsName, { move })
     : unarchiveWorkspace(wsName);
   wsScanCache.clear();
+  return res;
+}, 'POST');
+
+jsonApi('/api/workspace/archive-batch', (data) => {
+  const olderThanDays = data?.olderThanDays ?? 7;
+  const prefix = String(data?.prefix || '').trim();
+  const move = data?.move === true;
+  const dryRun = data?.dryRun === true;
+  const res = archiveWorkspacesBatch({ olderThanDays, prefix, move, dryRun });
+  if (!dryRun) {
+    wsScanCache.clear();
+  }
   return res;
 }, 'POST');
 

@@ -394,8 +394,26 @@ export function buildWorkspaceRelayPrompt(conv, entry = null, agysumScript = '',
   return { noteDir, latest, files, prompt };
 }
 
+const STATUS_EXPLICIT_RE =
+  /^(?:[-*+]\s+)?(?:\*\*)?(?:当前状态|状态|当前结论|结论|Status|State|Result|Verdict)(?:\*\*)?[：:]\s*(.+)$/i;
+const STATUS_HEADING_PREFIX_RE = /^#{1,3}\s*(?:Status|状态)[：:]\s*(.+)$/i;
+const STATUS_HEADING_KEYWORD_RE = /\b(?:COMPLETED|DONE|ALL GATES PASS|BLOCKED|FAILED)\b|已完成|已完工|进行中|待启动|已阻断/i;
+const STATUS_META_SKIP_RE =
+  /^(?:[-*+]\s+)?(?:\*\*)?(?:更新时间|最新详稿|工作目录|Mode|Work Directory|Workspace|Working Dir|Dir|Owner|Session|Model|Completed at|Updated at)(?:\*\*)?[：:]/i;
+const BARE_DONE_RE = /^(?:DONE|COMPLETED|已完成|已完工)\.?$/i;
+
+function truncateText(text, maxLen) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  return s.length <= maxLen ? s : `${s.slice(0, maxLen - 1)}…`;
+}
+
+function stripLeadingBullet(line) {
+  return String(line || '').trim().replace(/^[-*+]\s+/, '').trim();
+}
+
 /**
- * 读取工作台 status.md 中的简短状态摘要。
+ * 读取工作台 status.md 中的简短状态摘要（优先提取显式状态/结论行，跳过纯配置元信息行）。
  * @param {string} wsDir
  * @param {number} [maxLen]
  * @returns {string}
@@ -409,20 +427,98 @@ export function readStatusSummary(wsDir, maxLen = 120) {
   } catch {
     return '';
   }
+
   for (const ln of lines) {
     const s = ln.trim();
-    if (s.startsWith('- 当前状态：') || s.startsWith('- 状态：')) {
-      const val = s.slice(s.indexOf('：') + 1).trim();
-      return val.length <= maxLen ? val : `${val.slice(0, maxLen - 1)}…`;
+    if (!s) continue;
+    const m = STATUS_EXPLICIT_RE.exec(s);
+    if (m && m[1].trim()) {
+      return truncateText(m[1].trim(), maxLen);
     }
   }
+
+  for (const ln of lines.slice(0, 5)) {
+    const s = ln.trim();
+    if (!s.startsWith('#')) continue;
+    const hm = STATUS_HEADING_PREFIX_RE.exec(s);
+    if (hm && hm[1].trim()) {
+      return truncateText(hm[1].replace(/`/g, '').trim(), maxLen);
+    }
+    if (STATUS_HEADING_KEYWORD_RE.test(s)) {
+      return truncateText(s.replace(/^#+\s*/, '').replace(/`/g, '').trim(), maxLen);
+    }
+  }
+
+  const meaningful = [];
+  for (const ln of lines) {
+    const s = ln.trim();
+    if (!s || s.startsWith('#') || /^[-*_]{3,}$/.test(s)) continue;
+    if (STATUS_META_SKIP_RE.test(s)) continue;
+    if (/^(?:Completed|Updated)\s+at\s+/i.test(s)) continue;
+    meaningful.push(s);
+    if (meaningful.length >= 2) break;
+  }
+
+  if (meaningful.length > 0) {
+    if (BARE_DONE_RE.test(meaningful[0]) && meaningful[1]) {
+      return truncateText(`${meaningful[0]}: ${stripLeadingBullet(meaningful[1])}`, maxLen);
+    }
+    return truncateText(meaningful[0], maxLen);
+  }
+
   for (const ln of lines) {
     const s = ln.trim();
     if (s && !s.startsWith('#') && !s.startsWith('- 更新时间')) {
-      return s.length <= maxLen ? s : `${s.slice(0, maxLen - 1)}…`;
+      return truncateText(s, maxLen);
     }
   }
   return '';
+}
+
+/**
+ * 为未在状态库绑定会话的工作台（如 Swarm / 子代理自建工作台）推断轻量健康标签（DONE / WIP / PENDING / BLOCKED / -）。
+ * @param {string} wsDir
+ * @param {{ done?: number, total?: number } | null} [taskProgress]
+ * @returns {string}
+ */
+export function inferWorkspaceStatus(wsDir, taskProgress = null) {
+  const sf = join(wsDir, 'status.md');
+  if (existsSync(sf)) {
+    try {
+      const raw = readFileSync(sf, 'utf-8').slice(0, 4096);
+      const nonEmpty = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 12);
+      const probeLines = [];
+      if (nonEmpty.length > 0) probeLines.push(nonEmpty[0]);
+      for (const ln of nonEmpty.slice(1)) {
+        if (STATUS_EXPLICIT_RE.test(ln)) probeLines.push(ln);
+      }
+
+      for (const ln of probeLines) {
+        const cleaned = ln.replace(/\b(?:TOTAL_)?FAIL(?:S|ED)?\s*[:=]+\s*0\b/gi, '').replace(/0\s*(?:失败|错误)/g, '');
+        if (/\b(?:BLOCKED|FAILED|ABORTED)\b|已阻断|阻断|失败|挂起/i.test(cleaned)) {
+          return 'BLOCKED';
+        }
+        if (/\b(?:DONE|COMPLETED|ALL GATES PASS)\b|已完成|已完工|全部通过/i.test(cleaned)) {
+          return 'DONE';
+        }
+        if (/\b(?:PENDING|TODO)\b|待启动|未开始/i.test(cleaned)) {
+          return 'PENDING';
+        }
+        if (/\b(?:WIP|IN[_\s-]?PROGRESS|RUNNING)\b|进行中|执行中|推进中/i.test(cleaned)) {
+          return 'WIP';
+        }
+      }
+    } catch {
+      // 忽略读取异常
+    }
+  }
+
+  const total = Number(taskProgress?.total || 0);
+  const done = Number(taskProgress?.done || 0);
+  if (total > 0) {
+    return done >= total ? 'DONE' : 'WIP';
+  }
+  return '-';
 }
 
 /**

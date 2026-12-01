@@ -8,6 +8,7 @@
  *   node agynote.mjs status [all] [--archived] [--dead] [--filter <kw>] [--json]
  *   node agynote.mjs ls
  *   node agynote.mjs archive <工作台名> [--move] [--json]
+ *   node agynote.mjs archive --older-than <Nd> [--prefix <pfx>] [--dry-run] [--move] [--json]
  *   node agynote.mjs unarchive <工作台名> [--json]
  *   node agynote.mjs reset <会话ID或前缀> [--json]
  *   node agynote.mjs clean
@@ -19,7 +20,13 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { hasConfiguredAliases, readAliases } from '../lib/aliases.mjs';
-import { archiveWorkspace, loadArchivedMap, unarchiveWorkspace } from '../lib/archive.mjs';
+import {
+  archiveWorkspace,
+  archiveWorkspacesBatch,
+  loadArchivedMap,
+  parseOlderThanDays,
+  unarchiveWorkspace,
+} from '../lib/archive.mjs';
 import {
   loadConfig,
   parseEnvBool,
@@ -42,6 +49,7 @@ import { IGNORED_CONV_IDS, loadState, resetConvState, sessionHealth } from '../l
 import {
   cleanEmptyWorkspaces,
   formatNow,
+  inferWorkspaceStatus,
   readStatusSummary,
   RESERVED_WS_NAMES,
   statusTemplate,
@@ -57,6 +65,7 @@ const USAGE =
   '  agynote.mjs status [all] [--archived] [--dead] [--filter <kw>] [--json]\n' +
   '  agynote.mjs ls\n' +
   '  agynote.mjs archive <工作台名> [--move] [--json]\n' +
+  '  agynote.mjs archive --older-than <Nd> [--prefix <pfx>] [--dry-run] [--move] [--json]\n' +
   '  agynote.mjs unarchive <工作台名> [--json]\n' +
   '  agynote.mjs reset <会话ID或前缀> [--json]\n' +
   '  agynote.mjs clean\n' +
@@ -291,6 +300,8 @@ function cmdStatus(args) {
         : boundSessions[0].convShort;
       health = boundSessions[0].health;
       step = boundSessions[0].step !== null ? String(boundSessions[0].step) : '-';
+    } else {
+      health = inferWorkspaceStatus(d.full);
     }
     const summary = readStatusSummary(d.full, 44) || '-';
 
@@ -371,18 +382,90 @@ function cmdStatus(args) {
   }
 }
 
+function formatBytesBrief(n) {
+  const val = Number(n || 0);
+  if (val >= 1024 * 1024) return `${(val / (1024 * 1024)).toFixed(2)} MB`;
+  if (val >= 1024) return `${(val / 1024).toFixed(1)} KB`;
+  return `${val} B`;
+}
+
 function cmdArchive(args) {
   let name = '';
+  let olderThanRaw = '';
+  let prefix = '';
+  let dryRun = false;
   let move = false;
   let jsonMode = false;
-  for (const a of args) {
-    if (a === '--move') move = true;
-    else if (a === '--json') jsonMode = true;
-    else if (a.startsWith('-')) fail(`archive 未知参数: ${a}`);
-    else if (!name) name = a;
-    else fail(`archive 多余参数: ${a}`);
+
+  const takeVal = (a, idx) => (a.includes('=') ? [a.slice(a.indexOf('=') + 1), idx] : [args[idx + 1], idx + 1]);
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--move') {
+      move = true;
+    } else if (a === '--dry-run') {
+      dryRun = true;
+    } else if (a === '--json') {
+      jsonMode = true;
+    } else if (a === '--older-than' || a.startsWith('--older-than=')) {
+      const [val, nextI] = takeVal(a, i);
+      i = nextI;
+      if (!val) fail('缺少 --older-than 参数值（如 7d）');
+      olderThanRaw = val;
+    } else if (a === '--prefix' || a.startsWith('--prefix=')) {
+      const [val, nextI] = takeVal(a, i);
+      i = nextI;
+      if (!val) fail('缺少 --prefix 参数值');
+      prefix = val;
+    } else if (a.startsWith('-')) {
+      fail(`archive 未知参数: ${a}`);
+    } else if (!name) {
+      name = a;
+    } else {
+      fail(`archive 多余参数: ${a}`);
+    }
   }
-  if (!name) fail('用法: agynote.mjs archive <工作台名> [--move] [--json]');
+
+  if (olderThanRaw && name) {
+    fail('批量归档 (--older-than) 不可与单个工作台名同时使用');
+  }
+
+  if (olderThanRaw) {
+    try {
+      const days = parseOlderThanDays(olderThanRaw);
+      const res = archiveWorkspacesBatch({ olderThanDays: days, prefix, move, dryRun });
+      if (jsonMode) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+        return;
+      }
+      const modeStr = res.move ? '物理移动归档' : '逻辑归档（保留原路径不断链）';
+      if (res.dryRun) {
+        process.stdout.write(
+          `[预演] 命中 ${res.count} 个超过 ${res.olderThanDays} 天未更新的工作台 [${modeStr}]（约 ${formatBytesBrief(res.totalBytes)}）\n`,
+        );
+        for (const item of res.matched.slice(0, 20)) {
+          process.stdout.write(`- ${item.name} (${formatBytesBrief(item.totalBytes)}, 更新于 ${formatMonthDayTime(item.updatedAtMs)})\n`);
+        }
+        if (res.matched.length > 20) {
+          process.stdout.write(`... 另有 ${res.matched.length - 20} 个目录\n`);
+        }
+      } else {
+        process.stdout.write(
+          `已批量归档 ${res.count} 个超过 ${res.olderThanDays} 天的工作台 [${modeStr}]（约 ${formatBytesBrief(res.totalBytes)}）\n`,
+        );
+        if (res.skipped.length > 0) {
+          process.stdout.write(`跳过 ${res.skipped.length} 个冲突目录: ${res.skipped.map((s) => s.name).join(', ')}\n`);
+        }
+      }
+    } catch (err) {
+      fail(err?.message || String(err));
+    }
+    return;
+  }
+
+  if (!name) {
+    fail('用法: agynote.mjs archive <工作台名> [--move] [--json]\n  或: agynote.mjs archive --older-than <Nd> [--prefix <pfx>] [--dry-run] [--move] [--json]');
+  }
   try {
     const res = archiveWorkspace(name, { move });
     if (jsonMode) {

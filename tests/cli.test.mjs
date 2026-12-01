@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { createSandbox } from './helpers/sandbox.mjs';
@@ -151,6 +151,35 @@ describe('CLI 脚本：agynote / agysum / neturl', () => {
     assert.equal(existsSync(join(sb.noteRoot, '_archive', 'ws-demo', 'status.md')), true);
     execFileSync(process.execPath, [AGYNOTE, 'unarchive', 'ws-demo'], { env: sb.env, encoding: 'utf-8' });
     assert.equal(existsSync(join(sb.noteRoot, 'ws-demo', 'status.md')), true);
+
+    // 批量按天数归档 (--older-than / --dry-run / --prefix) 及未绑定工作台 DONE 推断
+    const oldSwarmDir = join(sb.noteRoot, 'w49-old-task');
+    mkdirSync(oldSwarmDir, { recursive: true });
+    writeFileSync(join(oldSwarmDir, 'status.md'), 'DONE\n- Phase 1: all checks PASS\n', 'utf-8');
+    const nineDaysAgo = new Date(Date.now() - 9 * 24 * 3600 * 1000);
+    utimesSync(join(oldSwarmDir, 'status.md'), nineDaysAgo, nineDaysAgo);
+    utimesSync(oldSwarmDir, nineDaysAgo, nineDaysAgo);
+
+    const statusBeforeBatch = JSON.parse(execFileSync(process.execPath, [AGYNOTE, 'status', '--filter', 'w49-old', '--json'], {
+      env: sb.env,
+      encoding: 'utf-8',
+    }));
+    assert.equal(statusBeforeBatch.workspaces[0].health, 'DONE');
+
+    const dryBatch = JSON.parse(execFileSync(process.execPath, [
+      AGYNOTE, 'archive', '--older-than', '7d', '--prefix', 'w49-', '--dry-run', '--json',
+    ], { env: sb.env, encoding: 'utf-8' }));
+    assert.equal(dryBatch.dryRun, true);
+    assert.equal(dryBatch.count, 1);
+    assert.equal(dryBatch.matched[0].name, 'w49-old-task');
+
+    const liveBatch = JSON.parse(execFileSync(process.execPath, [
+      AGYNOTE, 'archive', '--older-than=7d', '--prefix=w49-', '--json',
+    ], { env: sb.env, encoding: 'utf-8' }));
+    assert.equal(liveBatch.dryRun, false);
+    assert.equal(liveBatch.count, 1);
+    assert.deepEqual(liveBatch.archived, ['w49-old-task']);
+    assert.equal(existsSync(join(oldSwarmDir, 'status.md')), true);
   });
 
   it('agysum 支持跨三端 brain 寻址、损坏行容错、修改文件页脚、尾部分块快读及 --tools/--search/--json', () => {

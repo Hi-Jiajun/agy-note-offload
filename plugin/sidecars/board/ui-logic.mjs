@@ -25,8 +25,8 @@ export function esc(s) {
 
 export function badgeClass(health) {
   if (!health || health === '-') return 'muted';
-  if (health.startsWith('DEAD')) return 'err';
-  if (health.startsWith('RETRY')) return 'warn';
+  if (health.startsWith('DEAD') || health === 'BLOCKED') return 'err';
+  if (health.startsWith('RETRY') || health === 'WIP' || health === 'PENDING') return 'warn';
   return 'ok';
 }
 
