@@ -177,7 +177,24 @@ async function waitForCondition(fn, { timeoutMs = 6000, intervalMs = 80, label =
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-async function killAndWait(proc, signal = 'SIGTERM', timeoutMs = 3000) {
+function sendProcessSignal(proc, signal, useGroup = false) {
+  if (!proc || !proc.pid) return;
+  if (useGroup && process.platform !== 'win32') {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {
+      // 回退单进程信号
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // ignore
+  }
+}
+
+async function killAndWait(proc, signal = 'SIGTERM', timeoutMs = 3000, { useGroup = false } = {}) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   await new Promise((res) => {
     let settled = false;
@@ -188,17 +205,13 @@ async function killAndWait(proc, signal = 'SIGTERM', timeoutMs = 3000) {
       res();
     };
     const timer = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
+      sendProcessSignal(proc, 'SIGKILL', useGroup);
       setTimeout(finish, 300);
     }, timeoutMs);
     proc.once('close', finish);
     proc.once('exit', finish);
     try {
-      proc.kill(signal);
+      sendProcessSignal(proc, signal, useGroup);
     } catch {
       finish();
     }
@@ -223,7 +236,7 @@ async function launchChrome(chromeBin, profileDir) {
       `--user-data-dir=${profileDir}`,
       'about:blank',
     ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    { stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' },
   );
 
   try {
@@ -256,7 +269,7 @@ async function launchChrome(chromeBin, profileDir) {
     }
     return { proc, pageWsUrl: pageTarget.webSocketDebuggerUrl };
   } catch (err) {
-    await killAndWait(proc, 'SIGKILL', 2000);
+    await killAndWait(proc, 'SIGKILL', 2000, { useGroup: true });
     throw err;
   }
 }
@@ -495,10 +508,19 @@ export async function runUiSmoke({ requireBrowser = false } = {}) {
   } finally {
     if (cdp) cdp.close();
     await Promise.all([
-      killAndWait(chromeProc, 'SIGKILL', 3000),
+      killAndWait(chromeProc, 'SIGKILL', 3000, { useGroup: true }),
       killAndWait(sidecarProc, 'SIGTERM', 3000),
     ]);
-    sb.cleanup();
+    try {
+      sb.cleanup();
+    } catch {
+      await new Promise((r) => setTimeout(r, 300));
+      try {
+        sb.cleanup();
+      } catch {
+        // 忽略临时目录偶发异步文件句柄残留，不误判已通过的 UI 断言
+      }
+    }
   }
 }
 
