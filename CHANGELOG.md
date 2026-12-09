@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.3.2] - 2026-12-09
+
+### Fixed
+- **适配新版 `PLANNER_RESPONSE.error` 与 `ERROR_MESSAGE` 内容安全过滤拦截并闭环熔断防空转**：
+  - 升级 `plugin/scripts/hook-retry.mjs` 的安全拦截检测（`detectSafetyBlock`），在保留旧版正文尾标识别的同时，精准识别新版 Gemini 4 与 Claude 5.5 写入 `rec.error` 及 `ERROR_MESSAGE` 的 `blocked by content safety filters` 拦截，并修复 `isZeroOutputBlock` 对 `output_tokens === 0` 漏判的问题。
+  - 新增 `hasExhaustedHostSafetyRetries` 判定：当宿主内置 `Retries remaining: 3 -> 2 -> 1` 已全部耗尽且持续零输出被拦时，直接落账 `context_locked` 熔断而不盲目返回 `decision: "continue"` 浪费配额，由下轮 `PreInvocation` 零配额弹出熔断接续卡；对产出有效前半段正文后遭遇 `error` 中段拦截的场景仍走分级落盘保护，工具报错（`GENERIC`）与未纳管普通会话保持零介入；同步新增 Ring 3 故障回放夹具 `R09`（`09-safety-error-and-host-retries.replay.json`）。
+- **修复 `scripts/offload-miner.mjs` 在高子代理占比下的采样失真与工作台口径误差**：
+  - `scanRecentTranscripts` 升级为主会话与子代理分层配额采样（`100` 主会话 + `60` 子代理，且必采状态库活跃会话）与头尾双窗口（`32 KB` 头 + `128 KB` 尾）读取，彻底解决子代理淹没 25 条采样窗与大文件漏检头部 `/note-offload` 的问题，并拆分统计 `safetyErrorSteps`、`safetyErrorRecovered` 与 `safetyErrorTerminal`。
+  - `scanNoteRoot` 将 `largeFiles` 口径收敛为仅统计未归档活跃目录（归档目录大文件单列为 `archivedLargeFiles`），补充 `staleActive7d` 统计与滞留归档提案，并按受管/快出口与最大耗时分级汇报 `slow_operations`。
+- **补齐 `agysum.mjs` 新版中段安全拦截标注**：在 `formatStepContent` 中对非空正文且 `error` 为安全过滤拦截的步骤自动追加 `[安全拦截]` 标记，避免中段截断步骤在摘要中混同为正常完整回复。
+
+### Improved
+- **Hook 热路径只读快出口与 `slow_hook` 阶段埋点**：
+  - `plugin/lib/state.mjs` 的 `loadState` 改为先直接 `readFileSync` 解析，仅在 `ENOENT` 时回退 `ensureDataDir` 建目录与迁移探测，消除普通回合每次 6~7 次冗余同步磁盘调用。
+  - `hook-notice.mjs` 增加无触发关键词预筛跳过正则与摘要计算；`hook-retry.mjs` 在普通未入账非拦截回合跳过 `housekeeping()`；两者均拆分 `stdinMs` 与 `execMs` 并将 `phase`（`fast_exit` / `managed`）写入 `slow_hook.detail`，同时对未入账快出口采用 `250ms` 阈值（`SLOW_FAST_EXIT_THRESHOLD_MS`）降低系统高负载抖动噪声。
+- **无 `status.md` 工作台摘要优雅回退**：`plugin/lib/workspace.mjs` 的 `readStatusSummary` 在缺少 `status.md` 时自动回退提取最新非 `task.md` 的 Markdown 文件标题（如 `[handover-to-9th.md] ...`），并同步接入 `plugin/sidecars/board/main.mjs` 与 `agynote status`，改善总控交接及专题审计目录的可读性。
+
 ## [2.3.1] - 2026-12-02
 
 ### Improved

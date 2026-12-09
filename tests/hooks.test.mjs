@@ -897,4 +897,87 @@ describe('hooks 生命周期：按需零污染、Orchestrator 确认、Stop 递�
     }, sb.env), '{}');
     assert.equal(JSON.parse(readFileSync(stateFile, 'utf-8'))['esc-rw-1'], undefined);
   });
+
+  it('适配新版 error 安全过滤：宿主重试耗尽直接熔断防空转、中段有效正文落盘保护、工具报错不误判且 output_tokens=0 计零输出', () => {
+    const sb = newSandbox();
+    const stateFile = join(sb.dataDir, '.filter-retry-state.json');
+
+    // 1. 宿主内置 Retries remaining 3->2->1 全部耗尽后停在空正文 PLANNER_RESPONSE.error -> 直接 context_locked 熔断且不再 continue
+    runHook(NOTICE, {
+      conversationId: 'saf-exh-1',
+      initialNumSteps: 1,
+      lastUserInput: '/note-offload 检查安全边界',
+    }, sb.env);
+    const exhT = join(sb.root, 'saf-exh.jsonl');
+    writeTranscript(exhT, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n/note-offload 检查安全边界\n</USER_REQUEST>' },
+      { step_index: 10, type: 'PLANNER_RESPONSE', model: 'claude-sonnet-5-5-low', output_tokens: 0, content: '', error: 'response was blocked by content safety filters' },
+      { step_index: 11, type: 'ERROR_MESSAGE', error: 'A response attempt was blocked by content safety filters\nRetries remaining: 3', content: 'Error: A response attempt was blocked by content safety filters Retries remaining: 3' },
+      { step_index: 12, type: 'PLANNER_RESPONSE', model: 'claude-sonnet-5-5-low', output_tokens: 0, content: '', error: 'response was blocked by content safety filters' },
+      { step_index: 13, type: 'ERROR_MESSAGE', error: 'A response attempt was blocked by content safety filters\nRetries remaining: 1', content: 'Error: A response attempt was blocked by content safety filters Retries remaining: 1' },
+      { step_index: 14, type: 'PLANNER_RESPONSE', model: 'claude-sonnet-5-5-low', output_tokens: 0, content: '', error: 'response was blocked by content safety filters' },
+    ]);
+    assert.equal(runHook(RETRY, { conversationId: 'saf-exh-1', transcriptPath: exhT }, sb.env), '{}');
+    const stExh = JSON.parse(readFileSync(stateFile, 'utf-8'))['saf-exh-1'];
+    assert.equal(stExh.dead, true);
+    assert.equal(stExh.dead_reason, 'context_locked');
+    const blocked = JSON.parse(runHook(NOTICE, {
+      conversationId: 'saf-exh-1',
+      initialNumSteps: 15,
+      lastUserInput: '继续',
+    }, sb.env));
+    assert.equal(blocked.terminationBehavior, 'terminate');
+    assert.match(blocked.injectSteps[0].systemMessage.metadata.user_markdown, /上下文锁定/);
+
+    // 2. 新版 Gemini 4 输出有效前半段正文后遭遇 error 字段中段安全拦截 -> 落盘保护成果
+    runHook(NOTICE, {
+      conversationId: 'saf-mid-1',
+      initialNumSteps: 1,
+      lastUserInput: '/note-offload 分析固件结构',
+    }, sb.env);
+    const midT = join(sb.root, 'saf-mid.jsonl');
+    writeTranscript(midT, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n/note-offload 分析固件结构\n</USER_REQUEST>' },
+      {
+        step_index: 8,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-xhigh',
+        output_tokens: 1600,
+        content: '观察结果：已定位核心配置段与入口表。',
+        error: "response was blocked by content safety filters: This request was blocked by Gemini's filters.",
+      },
+    ]);
+    const midOut = runHook(RETRY, { conversationId: 'saf-mid-1', transcriptPath: midT }, sb.env);
+    assert.match(midOut, /"decision":"continue"/);
+    assert.match(midOut, /\[落盘\]/);
+
+    // 3. GENERIC 工具输出中提到安全过滤报错绝不误触发续跑
+    const genT = join(sb.root, 'saf-generic.jsonl');
+    writeTranscript(genT, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n/note-offload 检索日志\n</USER_REQUEST>' },
+      { step_index: 9, type: 'GENERIC', error: 'response was blocked by content safety filters', content: 'grep hit' },
+    ]);
+    assert.equal(runHook(RETRY, { conversationId: 'saf-mid-1', transcriptPath: genT }, sb.env), '{}');
+
+    // 4. 新版 output_tokens === 0 且无宿主重试链时，连续 2 次零输出 error 拦截触发 zero_streak 熔断
+    runHook(NOTICE, {
+      conversationId: 'saf-zero-1',
+      initialNumSteps: 1,
+      lastUserInput: '/note-offload 零输出测试',
+    }, sb.env);
+    const z1 = join(sb.root, 'saf-z1.jsonl');
+    writeTranscript(z1, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n/note-offload 零输出测试\n</USER_REQUEST>' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', output_tokens: 0, content: '', error: 'response was blocked by content safety filters' },
+    ]);
+    assert.match(runHook(RETRY, { conversationId: 'saf-zero-1', transcriptPath: z1 }, sb.env), /"decision":"continue"/);
+    writeTranscript(z1, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n/note-offload 零输出测试\n</USER_REQUEST>' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', output_tokens: 0, content: '', error: 'response was blocked by content safety filters' },
+    ]);
+    assert.equal(runHook(RETRY, { conversationId: 'saf-zero-1', transcriptPath: z1 }, sb.env), '{}');
+    const stZero = JSON.parse(readFileSync(stateFile, 'utf-8'))['saf-zero-1'];
+    assert.equal(stZero.dead, true);
+    assert.equal(stZero.dead_reason, 'context_locked');
+  });
 });

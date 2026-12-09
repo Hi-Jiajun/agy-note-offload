@@ -412,15 +412,69 @@ function stripLeadingBullet(line) {
   return String(line || '').trim().replace(/^[-*+]\s+/, '').trim();
 }
 
+function readFallbackMarkdownSummary(wsDir, maxLen = 120) {
+  let entries = [];
+  try {
+    entries = readdirSync(wsDir, { withFileTypes: true });
+  } catch {
+    return '';
+  }
+  const mdFiles = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.md') || ent.name === 'status.md') continue;
+    const full = join(wsDir, ent.name);
+    try {
+      const st = statSync(full);
+      mdFiles.push({ name: ent.name, full, mtimeMs: st.mtimeMs, isTask: ent.name === 'task.md' });
+    } catch {
+      // 忽略单文件读取失败
+    }
+  }
+  if (mdFiles.length === 0) return '';
+  mdFiles.sort((a, b) => {
+    if (a.isTask !== b.isTask) return a.isTask ? 1 : -1;
+    return b.mtimeMs - a.mtimeMs;
+  });
+
+  const picked = mdFiles[0];
+  let lines;
+  try {
+    lines = readFileSync(picked.full, 'utf-8').slice(0, 4096).split(/\r?\n/);
+  } catch {
+    return '';
+  }
+
+  let snippet = '';
+  for (const ln of lines) {
+    const s = ln.trim();
+    if (!s || /^[-*_]{3,}$/.test(s)) continue;
+    if (s.startsWith('#')) {
+      const title = s.replace(/^#+\s*/, '').replace(/`/g, '').trim();
+      if (title) {
+        snippet = title;
+        break;
+      }
+      continue;
+    }
+    if (STATUS_META_SKIP_RE.test(s)) continue;
+    snippet = stripLeadingBullet(s).replace(/`/g, '').trim();
+    if (snippet) break;
+  }
+  if (!snippet) return truncateText(`[${picked.name}]`, maxLen);
+  return truncateText(`[${picked.name}] ${snippet}`, maxLen);
+}
+
 /**
- * 读取工作台 status.md 中的简短状态摘要（优先提取显式状态/结论行，跳过纯配置元信息行）。
+ * 读取工作台 status.md 中的简短状态摘要（优先提取显式状态/结论行，跳过纯配置元信息行；缺少 status.md 时回退最新 Markdown 标题）。
  * @param {string} wsDir
  * @param {number} [maxLen]
  * @returns {string}
  */
 export function readStatusSummary(wsDir, maxLen = 120) {
   const sf = join(wsDir, 'status.md');
-  if (!existsSync(sf)) return '';
+  if (!existsSync(sf)) {
+    return readFallbackMarkdownSummary(wsDir, maxLen);
+  }
   let lines;
   try {
     lines = readFileSync(sf, 'utf-8').split(/\r?\n/);

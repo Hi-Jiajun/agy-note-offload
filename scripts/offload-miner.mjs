@@ -14,11 +14,17 @@ import { IGNORED_CONV_IDS, TTL_SEC } from '../plugin/lib/state.mjs';
 import { hasExplicitOffload, isWorkspaceFileCandidate, wsNameFromEntry } from '../plugin/lib/workspace.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const TAIL_BYTES = 262_144;
+const HEAD_BYTES = 32_768;
+const TAIL_BYTES = 131_072;
+const FULL_READ_THRESHOLD_BYTES = HEAD_BYTES + TAIL_BYTES;
 const LARGE_FILE_BYTES = 512 * 1024;
-const MAX_TRANSCRIPTS = 25;
+const STALE_DAYS_MS = 7 * 24 * 3600 * 1000;
+const MAX_CANDIDATE_DIRS = 500;
+const MAX_MAIN_TRANSCRIPTS = 100;
+const MAX_SUBAGENT_TRANSCRIPTS = 60;
 const FULL_BLOCK_MARKER = "This request was blocked by Gemini's filters.";
 const FULL_BLOCK_SUFFIX = 'policies.google.com/terms/generative-ai/use-policy).';
+const SAFETY_ERROR_RE = /blocked by content safety filters|blocked by Gemini(?:'s)? filters/i;
 
 function isGeminiFilterBlocked(body) {
   if (typeof body !== 'string') return false;
@@ -34,16 +40,46 @@ function isGeminiFilterBlocked(body) {
   );
 }
 
-function readTailText(filePath, maxBytes = TAIL_BYTES) {
+function readHeadAndTailText(filePath, headBytes = HEAD_BYTES, tailBytes = TAIL_BYTES) {
   let fd = -1;
   try {
     const size = statSync(filePath).size;
     if (size <= 0) return '';
-    const start = Math.max(0, size - maxBytes);
-    const len = size - start;
+    fd = openSync(filePath, 'r');
+    if (size <= headBytes + tailBytes || size <= FULL_READ_THRESHOLD_BYTES) {
+      const buf = Buffer.allocUnsafe(size);
+      const n = readSync(fd, buf, 0, size, 0);
+      return buf.subarray(0, n).toString('utf-8');
+    }
+    const hBuf = Buffer.allocUnsafe(headBytes);
+    const hn = readSync(fd, hBuf, 0, headBytes, 0);
+    const tStart = Math.max(headBytes, size - tailBytes);
+    const tLen = size - tStart;
+    const tBuf = Buffer.allocUnsafe(tLen);
+    const tn = readSync(fd, tBuf, 0, tLen, tStart);
+    return `${hBuf.subarray(0, hn).toString('utf-8')}\n${tBuf.subarray(0, tn).toString('utf-8')}`;
+  } catch {
+    return '';
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function readHeadSample(filePath, maxBytes = HEAD_BYTES) {
+  let fd = -1;
+  try {
+    const size = statSync(filePath).size;
+    if (size <= 0) return '';
+    const len = Math.min(size, maxBytes);
     const buf = Buffer.allocUnsafe(len);
     fd = openSync(filePath, 'r');
-    const n = readSync(fd, buf, 0, len, start);
+    const n = readSync(fd, buf, 0, len, 0);
     return buf.subarray(0, n).toString('utf-8');
   } catch {
     return '';
@@ -95,6 +131,7 @@ function scanState(statePath, env) {
     fileNoteDirAnomalies: 0,
     multiSessionWorkspaces: 0,
     maxSessionsPerWorkspace: 0,
+    activeConvIds: [],
   };
   if (!existsSync(statePath)) {
     return emptyResult;
@@ -108,6 +145,7 @@ function scanState(statePath, env) {
   const noteRoot = getNoteRoot(env);
   const nowSec = Date.now() / 1000;
   const wsCounts = new Map();
+  const activeConvIds = [];
   let totalEntries = 0;
   let expiredEntries = 0;
   let offloadActive = 0;
@@ -123,6 +161,7 @@ function scanState(statePath, env) {
       continue;
     }
     totalEntries += 1;
+    activeConvIds.push(cid);
     if (entry.offload_mode) offloadActive += 1;
     if (entry.dead) deadCount += 1;
     if (entry.orch_confirmed) orchConfirmedCount += 1;
@@ -153,6 +192,7 @@ function scanState(statePath, env) {
     fileNoteDirAnomalies,
     multiSessionWorkspaces,
     maxSessionsPerWorkspace,
+    activeConvIds,
   };
 }
 
@@ -165,15 +205,22 @@ function scanNoteRoot(noteRoot, archivedMap = {}) {
       emptyDirs: 0,
       missingStatusDirs: 0,
       largeFiles: 0,
+      archivedLargeFiles: 0,
+      staleActive7d: 0,
+      staleActiveBytes7d: 0,
       standaloneRootFiles: 0,
     };
   }
+  const staleCutoffMs = Date.now() - STALE_DAYS_MS;
   let workspaceDirs = 0;
   let activeWorkspaceDirs = 0;
   let archivedWorkspaceDirs = 0;
   let emptyDirs = 0;
   let missingStatusDirs = 0;
   let largeFiles = 0;
+  let archivedLargeFiles = 0;
+  let staleActive7d = 0;
+  let staleActiveBytes7d = 0;
   let standaloneRootFiles = 0;
 
   for (const ent of readdirSync(noteRoot, { withFileTypes: true })) {
@@ -206,18 +253,30 @@ function scanNoteRoot(noteRoot, archivedMap = {}) {
       continue;
     }
     let hasStatus = false;
+    let dirBytes = 0;
+    let maxMtimeMs = lst.mtimeMs;
     for (const f of items) {
       if (!f.isFile()) continue;
       if (f.name === 'status.md') hasStatus = true;
       try {
-        if (statSync(join(full, f.name)).size > LARGE_FILE_BYTES) {
-          largeFiles += 1;
+        const fst = statSync(join(full, f.name));
+        dirBytes += fst.size;
+        if (fst.mtimeMs > maxMtimeMs) maxMtimeMs = fst.mtimeMs;
+        if (fst.size > LARGE_FILE_BYTES) {
+          if (isArchived) archivedLargeFiles += 1;
+          else largeFiles += 1;
         }
       } catch {
         // ignore
       }
     }
-    if (!hasStatus && !isArchived) missingStatusDirs += 1;
+    if (!isArchived) {
+      if (!hasStatus) missingStatusDirs += 1;
+      if (maxMtimeMs < staleCutoffMs) {
+        staleActive7d += 1;
+        staleActiveBytes7d += dirBytes;
+      }
+    }
   }
 
   return {
@@ -227,13 +286,19 @@ function scanNoteRoot(noteRoot, archivedMap = {}) {
     emptyDirs,
     missingStatusDirs,
     largeFiles,
+    archivedLargeFiles,
+    staleActive7d,
+    staleActiveBytes7d,
     standaloneRootFiles,
   };
 }
 
-function scanRecentTranscripts(env, days = 7) {
+function scanRecentTranscripts(env, days = 7, activeConvIds = []) {
   const sinceMs = Date.now() - Math.max(1, days) * 24 * 3600 * 1000;
+  const activeSet = new Set(Array.isArray(activeConvIds) ? activeConvIds : []);
   const candidates = [];
+  const seenPaths = new Set();
+
   for (const brain of getBrainDirs(env)) {
     let entries = [];
     try {
@@ -244,65 +309,137 @@ function scanRecentTranscripts(env, days = 7) {
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
       const tPath = join(brain, ent.name, '.system_generated', 'logs', 'transcript.jsonl');
-      if (!existsSync(tPath)) continue;
+      if (!existsSync(tPath) || seenPaths.has(tPath)) continue;
       try {
         const st = statSync(tPath);
-        if (st.mtimeMs >= sinceMs) {
-          candidates.push({ path: tPath, mtimeMs: st.mtimeMs });
+        const isTracked = activeSet.has(ent.name);
+        if (st.mtimeMs >= sinceMs || isTracked) {
+          seenPaths.add(tPath);
+          candidates.push({ id: ent.name, path: tPath, mtimeMs: st.mtimeMs, isTracked });
         }
       } catch {
         // ignore
       }
     }
   }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const picked = candidates.slice(0, MAX_TRANSCRIPTS);
 
+  const totalRecentDirs = candidates.length;
+  candidates.sort((a, b) => {
+    if (a.isTracked !== b.isTracked) return a.isTracked ? -1 : 1;
+    return b.mtimeMs - a.mtimeMs;
+  });
+
+  const pickedMain = [];
+  const pickedSub = [];
+  const inspectCap = Math.min(candidates.length, MAX_CANDIDATE_DIRS);
+  for (let i = 0; i < inspectCap; i += 1) {
+    const item = candidates[i];
+    if (!item.isTracked && pickedMain.length >= MAX_MAIN_TRANSCRIPTS && pickedSub.length >= MAX_SUBAGENT_TRANSCRIPTS) {
+      break;
+    }
+    const head = readHeadSample(item.path, HEAD_BYTES);
+    if (!head) continue;
+    const isMain = head.includes('"type":"USER_INPUT"') || head.includes('"type": "USER_INPUT"');
+    if (isMain) {
+      if (item.isTracked || pickedMain.length < MAX_MAIN_TRANSCRIPTS) {
+        pickedMain.push({ ...item, isMain: true });
+      }
+    } else if (item.isTracked || pickedSub.length < MAX_SUBAGENT_TRANSCRIPTS) {
+      pickedSub.push({ ...item, isMain: false });
+    }
+  }
+
+  const picked = [...pickedMain, ...pickedSub];
   let sessionsScanned = 0;
+  let mainSessionsScanned = 0;
+  let subagentSessionsScanned = 0;
   let offloadSessions = 0;
+  let ruleInjectedSessions = 0;
   let filterBlockSteps = 0;
   let claudeSafetyBlocks = 0;
+  let safetyErrorSteps = 0;
+  let safetyErrorRecovered = 0;
+  let safetyErrorTerminal = 0;
+
   for (const item of picked) {
-    const raw = readTailText(item.path, TAIL_BYTES);
+    const raw = readHeadAndTailText(item.path, HEAD_BYTES, TAIL_BYTES);
     if (!raw) continue;
     sessionsScanned += 1;
-    let sawOffload = false;
+    if (item.isMain) mainSessionsScanned += 1;
+    else subagentSessionsScanned += 1;
+
+    const recs = [];
     for (const line of raw.split(/\r?\n/)) {
       if (!line.startsWith('{')) continue;
-      if (
-        !line.includes('/note-offload') &&
-        !line.includes('[落盘模式') &&
-        !line.includes('blocked by Gemini') &&
-        !line.includes('blocked by content safety filters')
-      ) {
-        continue;
-      }
       let rec;
       try {
         rec = JSON.parse(line);
       } catch {
         continue;
       }
-      if (!rec || typeof rec !== 'object') continue;
+      if (rec && typeof rec === 'object' && !Array.isArray(rec)) {
+        recs.push(rec);
+      }
+    }
+
+    let sawOffload = false;
+    let sawRuleInject = false;
+    for (let i = 0; i < recs.length; i += 1) {
+      const rec = recs[i];
       const content = typeof rec.content === 'string' ? rec.content : '';
+      const errStr = typeof rec.error === 'string' ? rec.error : '';
+
       if (rec.type === 'USER_INPUT' && hasExplicitOffload(content)) {
         sawOffload = true;
       } else if (rec.type === 'SYSTEM_MESSAGE' && (content.includes('[落盘模式]') || content.includes('[落盘模式规则已升级'))) {
         sawOffload = true;
-      } else if (rec.type === 'PLANNER_RESPONSE' && isGeminiFilterBlocked(content)) {
-        filterBlockSteps += 1;
-      } else if (rec.type === 'ERROR_MESSAGE' && /blocked by content safety filters/i.test(content)) {
-        claudeSafetyBlocks += 1;
+        sawRuleInject = true;
+      } else if (rec.type === 'PLANNER_RESPONSE') {
+        if (isGeminiFilterBlocked(content)) {
+          filterBlockSteps += 1;
+        } else if (errStr && SAFETY_ERROR_RE.test(errStr)) {
+          safetyErrorSteps += 1;
+          const next = recs[i + 1];
+          const nextNext = recs[i + 2];
+          const isTurnEnd =
+            !next ||
+            next.type === 'USER_INPUT' ||
+            (Number.isInteger(next.step_index) && Number.isInteger(rec.step_index) && next.step_index <= rec.step_index);
+          if (isTurnEnd) {
+            safetyErrorTerminal += 1;
+          } else if (
+            next.type === 'ERROR_MESSAGE' &&
+            nextNext?.type === 'PLANNER_RESPONSE' &&
+            !SAFETY_ERROR_RE.test(String(nextNext.error || ''))
+          ) {
+            safetyErrorRecovered += 1;
+          }
+        }
+      } else if (rec.type === 'ERROR_MESSAGE') {
+        const hay = `${errStr}\n${content}`;
+        if (/blocked by content safety filters/i.test(hay)) {
+          if (!/blocked by Gemini/i.test(hay)) {
+            claudeSafetyBlocks += 1;
+          }
+        }
       }
     }
     if (sawOffload) offloadSessions += 1;
+    if (sawRuleInject) ruleInjectedSessions += 1;
   }
 
   return {
+    totalRecentDirs,
     sessionsScanned,
+    mainSessionsScanned,
+    subagentSessionsScanned,
     offloadSessions,
+    ruleInjectedSessions,
     filterBlockSteps,
     claudeSafetyBlocks,
+    safetyErrorSteps,
+    safetyErrorRecovered,
+    safetyErrorTerminal,
   };
 }
 
@@ -319,9 +456,10 @@ export function runMiner({ env = process.env, dataDir = '', noteRoot = '', days 
   const recentFlight = readFlightEvents(resolvedDataDir, { limit: 200, sinceMs: Date.now() - days * 24 * 3600 * 1000 });
   const hookLog = scanHookLog(getLogPath(effectiveEnv));
   const archivedMap = loadArchivedMap(effectiveEnv);
-  const state = scanState(getStatePath(effectiveEnv), effectiveEnv);
+  const stateRaw = scanState(getStatePath(effectiveEnv), effectiveEnv);
+  const { activeConvIds, ...state } = stateRaw;
   const workspaces = scanNoteRoot(resolvedNoteRoot, archivedMap);
-  const transcripts = scanRecentTranscripts(effectiveEnv, days);
+  const transcripts = scanRecentTranscripts(effectiveEnv, days, activeConvIds);
 
   const proposals = [];
   if (flight.byLevel.error > 0) {
@@ -372,6 +510,13 @@ export function runMiner({ env = process.env, dataDir = '', noteRoot = '', days 
       summary: `当前未归档活跃工作台目录达 ${workspaces.activeWorkspaceDirs} 个（总计 ${workspaces.workspaceDirs} 个，已归档 ${workspaces.archivedWorkspaceDirs} 个），建议运行 agynote archive --older-than 7d 逻辑归档历史工作台`,
       metric: workspaces.activeWorkspaceDirs,
     });
+  } else if (workspaces.staleActive7d >= 15) {
+    proposals.push({
+      priority: 'P2',
+      code: 'stale_workspaces_7d',
+      summary: `当前活跃工作台中有 ${workspaces.staleActive7d}/${workspaces.activeWorkspaceDirs} 个超过 7 天未更新，建议运行 agynote archive --older-than 7d 逻辑归档`,
+      metric: workspaces.staleActive7d,
+    });
   }
   if (state.multiSessionWorkspaces > 0) {
     proposals.push({
@@ -382,10 +527,23 @@ export function runMiner({ env = process.env, dataDir = '', noteRoot = '', days 
     });
   }
   if (flight.slowCount > 0) {
+    const unclassified = Math.max(0, flight.slowCount - flight.slowManagedCount - flight.slowFastExitCount);
+    const severe =
+      flight.slowManagedCount > 0 ||
+      flight.maxDurationMs >= 500 ||
+      (unclassified > 0 && flight.slowFastExitCount === 0);
+    const parts = [];
+    if (flight.slowManagedCount > 0 || flight.slowFastExitCount > 0) {
+      parts.push(`受管=${flight.slowManagedCount}`, `快出口=${flight.slowFastExitCount}`);
+      if (unclassified > 0) parts.push(`历史未分类=${unclassified}`);
+    } else if (unclassified > 0) {
+      parts.push(`历史未分类=${unclassified}`);
+    }
+    if (flight.maxDurationMs > 0) parts.push(`最大=${flight.maxDurationMs}ms`);
     proposals.push({
-      priority: 'P1',
+      priority: severe ? 'P1' : 'P2',
       code: 'slow_operations',
-      summary: `近 ${days} 天捕获 ${flight.slowCount} 次慢操作 (>= 100ms)，建议核查慢点来源`,
+      summary: `近 ${days} 天捕获 ${flight.slowCount} 次慢操作 (${parts.join(', ')})，建议核查慢点来源`,
       metric: flight.slowCount,
     });
   }
@@ -398,6 +556,9 @@ export function runMiner({ env = process.env, dataDir = '', noteRoot = '', days 
       byLevel: flight.byLevel,
       bySource: flight.bySource,
       slowCount: flight.slowCount,
+      slowManagedCount: flight.slowManagedCount,
+      slowFastExitCount: flight.slowFastExitCount,
+      maxDurationMs: flight.maxDurationMs,
       lockTimeoutCount: flight.lockTimeoutCount,
       blockedCount: flight.blockedCount,
       recentEventsSampled: recentFlight.length,
@@ -439,10 +600,10 @@ if (isMain) {
       `追踪状态: entries=${report.state.totalEntries}, activeOffload=${report.state.offloadActive}, dead=${report.state.deadCount}, multiSessionWs=${report.state.multiSessionWorkspaces}\n`,
     );
     process.stdout.write(
-      `工作台健康: dirs=${report.workspaces.workspaceDirs} (active=${report.workspaces.activeWorkspaceDirs}, archived=${report.workspaces.archivedWorkspaceDirs}), empty=${report.workspaces.emptyDirs}, missingStatus=${report.workspaces.missingStatusDirs}, largeFiles=${report.workspaces.largeFiles}, rootFiles=${report.workspaces.standaloneRootFiles}\n`,
+      `工作台健康: dirs=${report.workspaces.workspaceDirs} (active=${report.workspaces.activeWorkspaceDirs}, stale7d=${report.workspaces.staleActive7d}, archived=${report.workspaces.archivedWorkspaceDirs}), empty=${report.workspaces.emptyDirs}, missingStatus=${report.workspaces.missingStatusDirs}, largeFiles=${report.workspaces.largeFiles} (archivedLarge=${report.workspaces.archivedLargeFiles}), rootFiles=${report.workspaces.standaloneRootFiles}\n`,
     );
     process.stdout.write(
-      `近端会话抽样: scanned=${report.transcripts.sessionsScanned}, offload=${report.transcripts.offloadSessions}, filterBlocks=${report.transcripts.filterBlockSteps}, claudeBlocks=${report.transcripts.claudeSafetyBlocks}\n`,
+      `近端会话抽样: recentDirs=${report.transcripts.totalRecentDirs}, scanned=${report.transcripts.sessionsScanned} (main=${report.transcripts.mainSessionsScanned}, sub=${report.transcripts.subagentSessionsScanned}), offload=${report.transcripts.offloadSessions}, ruleInjected=${report.transcripts.ruleInjectedSessions}, filterBlocks=${report.transcripts.filterBlockSteps}, safetyErrors=${report.transcripts.safetyErrorSteps} (recovered=${report.transcripts.safetyErrorRecovered}, terminal=${report.transcripts.safetyErrorTerminal}), claudeBlocks=${report.transcripts.claudeSafetyBlocks}\n`,
     );
     if (report.proposals.length === 0) {
       process.stdout.write('改进提案: 当前运行健康，无待处理异常提案。\n');

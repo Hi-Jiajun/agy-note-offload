@@ -406,6 +406,12 @@ function formatStepContent(r) {
   if (isGeminiBlockStep(r)) {
     const stripped = c.trimEnd().replace(/\s*This request was blocked by Gemini's filters\.[\s\S]*$/i, '').trim();
     c = stripped ? `${stripped} [后段被拦]` : '[被拦]';
+  } else if (isSafetyErrorStep(r)) {
+    if (c.trim()) {
+      c = `${c.trim()} [安全拦截]`;
+    } else {
+      c = `[错误: ${r.error.trim()}]`;
+    }
   } else if (!c.trim() && typeof r.error === 'string' && r.error.trim()) {
     c = `[错误: ${r.error.trim()}]`;
   }

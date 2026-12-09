@@ -7,7 +7,12 @@ import { join } from 'node:path';
 import { hasConfiguredAliases } from '../lib/aliases.mjs';
 import { loadConfig, saveConfig } from '../lib/config.mjs';
 import { detectConflicts, isActiveControlTowerController } from '../lib/conflicts.mjs';
-import { appendFlightEvent, SLOW_OP_THRESHOLD_MS, touchHookHeartbeat } from '../lib/logger.mjs';
+import {
+  appendFlightEvent,
+  SLOW_FAST_EXIT_THRESHOLD_MS,
+  SLOW_OP_THRESHOLD_MS,
+  touchHookHeartbeat,
+} from '../lib/logger.mjs';
 import { getMapPath, getPluginRoot, shortPath } from '../lib/paths.mjs';
 import { applySanitizeIfEnabled } from '../lib/sanitize.mjs';
 import {
@@ -30,6 +35,7 @@ const TAIL_BYTES = 131_072;
 const RULE_REV = 2;
 const DUAL_PHASE_TOOLS = new Set(['exit_plan_mode', 'enter_plan_mode']);
 const RETRY_RESET_KEYS = ['tries', 'zero_streak', 'dead', 'dead_reason', 'notified', 'defer_alias'];
+const QUICK_TRIGGER_RE = /note-offload|落盘|文件模式|agy-notes/i;
 
 function hasToolCall(rec, names) {
   const calls = Array.isArray(rec?.tool_calls) ? rec.tool_calls : [];
@@ -261,8 +267,10 @@ function buildConflictMarkdown(conflicts) {
 }
 
 function main() {
-  const t0 = Date.now();
+  const tStart = Date.now();
   const payload = readStdinJson();
+  const t0 = Date.now();
+  const stdinMs = t0 - tStart;
   if (!payload) {
     process.stdout.write('{}\n');
     return;
@@ -326,29 +334,35 @@ function main() {
     return;
   }
 
-  const wsDir = extractNoteDir(lastRaw);
-  const explicitOff = hasExplicitOffloadOff(lastRaw);
-  const explicitOffload = hasExplicitOffload(lastRaw);
-  const curSig = hasInputField ? inputSig(lastRaw) : '';
+  const noteRootEnv = process.env.AGY_NOTE_ROOT || '';
+  const hasCustomRoot = Boolean(noteRootEnv) && !noteRootEnv.replace(/[\\/]+$/, '').endsWith('/agy-notes') && !noteRootEnv.replace(/[\\/]+$/, '').endsWith('\\agy-notes');
+  const maybeTriggered = Boolean(lastRaw) && (hasCustomRoot || QUICK_TRIGGER_RE.test(lastRaw));
+
+  const wsDir = maybeTriggered ? extractNoteDir(lastRaw) : '';
+  const explicitOff = maybeTriggered ? hasExplicitOffloadOff(lastRaw) : false;
+  const explicitOffload = maybeTriggered ? hasExplicitOffload(lastRaw) : false;
 
   if (!explicitOff && !explicitOffload && !wsDir) {
     const preState = loadState();
     if (!Object.hasOwn(preState, conv)) {
-      const durationMs = Date.now() - t0;
-      if (durationMs >= SLOW_OP_THRESHOLD_MS) {
+      const execMs = Date.now() - t0;
+      if (execMs >= SLOW_FAST_EXIT_THRESHOLD_MS) {
         appendFlightEvent(process.env, {
           level: 'warn',
           source: 'hook-notice',
           event: 'slow_hook',
           conv,
-          durationMs,
-          message: `PreInvocation hook 执行较慢 (${durationMs}ms)`,
+          durationMs: execMs,
+          message: `PreInvocation 快出口较慢 (${execMs}ms, stdin=${stdinMs}ms)`,
+          detail: { phase: 'fast_exit', execMs, stdinMs, tracked: false },
         });
       }
       process.stdout.write('{}\n');
       return;
     }
   }
+
+  const curSig = hasInputField ? inputSig(lastRaw) : '';
 
   const cfg = loadConfig(process.env);
   const retryWindowSec = cfg.retryWindowMin * 60;
@@ -792,7 +806,8 @@ function main() {
       event: 'slow_hook',
       conv,
       durationMs,
-      message: `PreInvocation hook 执行较慢 (${durationMs}ms)`,
+      message: `PreInvocation hook 执行较慢 (${durationMs}ms, stdin=${stdinMs}ms)`,
+      detail: { phase: 'managed', execMs: durationMs, stdinMs, tracked: true },
     });
   }
   process.stdout.write(`${JSON.stringify(output || {})}\n`);

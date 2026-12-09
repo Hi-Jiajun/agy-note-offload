@@ -1,0 +1,8 @@
+{
+  "id": "R09",
+  "title": "新版 PLANNER_RESPONSE.error 安全过滤识别、宿主重试耗尽直接熔断防空转与中段有效输出落盘保护",
+  "kind": "safety_error_and_host_retries",
+  "exhaustedConvId": "r09-exh-1111-2222-3333-444455556666",
+  "midstreamErrConvId": "r09-mid-1111-2222-3333-444455556666",
+  "unmanagedConvId": "r09-unm-1111-2222-3333-444455556666"
+}

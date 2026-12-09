@@ -58,13 +58,27 @@ export function withStateLock(fn, env = process.env, options = {}) {
  * @returns {Record<string, any>}
  */
 export function loadState(env = process.env) {
-  ensureDataDir(env);
   const statePath = getStatePath(env);
-  if (!existsSync(statePath)) return {};
+  let text = '';
+  try {
+    text = readFileSync(statePath, 'utf-8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      ensureDataDir(env);
+      if (!existsSync(statePath)) return {};
+      try {
+        text = readFileSync(statePath, 'utf-8');
+      } catch {
+        return {};
+      }
+    } else {
+      return {};
+    }
+  }
 
   let raw;
   try {
-    raw = JSON.parse(readFileSync(statePath, 'utf-8'));
+    raw = JSON.parse(text);
   } catch {
     return {};
   }

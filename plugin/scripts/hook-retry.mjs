@@ -5,7 +5,12 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { loadConfig } from '../lib/config.mjs';
 import { isActiveControlTowerController } from '../lib/conflicts.mjs';
-import { appendFlightEvent, SLOW_OP_THRESHOLD_MS, touchHookHeartbeat } from '../lib/logger.mjs';
+import {
+  appendFlightEvent,
+  SLOW_FAST_EXIT_THRESHOLD_MS,
+  SLOW_OP_THRESHOLD_MS,
+  touchHookHeartbeat,
+} from '../lib/logger.mjs';
 import { applySanitizeIfEnabled } from '../lib/sanitize.mjs';
 import {
   appendLog,
@@ -27,6 +32,8 @@ const EXPECTED = 'Stop';
 const MARKER = 'blocked by Gemini';
 const FULL_BLOCK_MARKER = "This request was blocked by Gemini's filters.";
 const FULL_BLOCK_SUFFIX = 'policies.google.com/terms/generative-ai/use-policy).';
+const SAFETY_ERROR_RE = /blocked by content safety filters|blocked by Gemini(?:'s)? filters/i;
+const HOST_RETRY_RE = /Retries remaining:\s*(\d+)/i;
 const SUBAGENT_MSG_RE = /\[Message\][^\n]*?sender=([^\s]+)[^\n]*?content=([\s\S]+)/;
 
 function isGeminiFilterBlocked(body) {
@@ -44,6 +51,97 @@ function isGeminiFilterBlocked(body) {
     return true;
   }
   return false;
+}
+
+function detectSafetyBlock(rec) {
+  if (!rec || typeof rec !== 'object') {
+    return { blocked: false, kind: '', hasPrefix: false };
+  }
+  const type = String(rec.type || '');
+  if (type && type !== 'PLANNER_RESPONSE' && type !== 'ERROR_MESSAGE') {
+    return { blocked: false, kind: '', hasPrefix: false };
+  }
+  const body = typeof rec.content === 'string' ? rec.content : '';
+  const errStr = typeof rec.error === 'string' ? rec.error : '';
+
+  if (type === 'ERROR_MESSAGE') {
+    if (SAFETY_ERROR_RE.test(errStr) || SAFETY_ERROR_RE.test(body)) {
+      return { blocked: true, kind: 'error_message', hasPrefix: false };
+    }
+    return { blocked: false, kind: '', hasPrefix: false };
+  }
+
+  if (isGeminiFilterBlocked(body)) {
+    const stripped = body.trimEnd().replace(/\s*This request was blocked by Gemini's filters\.[\s\S]*$/i, '').trim();
+    return { blocked: true, kind: 'gemini_content', hasPrefix: stripped.length > 0 };
+  }
+  if (errStr && SAFETY_ERROR_RE.test(errStr)) {
+    return { blocked: true, kind: 'planner_error', hasPrefix: body.trim().length > 0 };
+  }
+  return { blocked: false, kind: '', hasPrefix: false };
+}
+
+function findTurnStartIndex(recs) {
+  for (let i = recs.length - 1; i >= 0; i -= 1) {
+    if (recs[i]?.type === 'USER_INPUT') return i + 1;
+  }
+  for (let i = recs.length - 1; i >= 0; i -= 1) {
+    const r = recs[i];
+    if (r?.type !== 'SYSTEM_MESSAGE') continue;
+    const raw = typeof r.content === 'string' ? r.content : '';
+    if (
+      raw.includes('[Message]') &&
+      !raw.includes('injected by a ') &&
+      !raw.includes('[落盘模式]') &&
+      !raw.includes('[规划精简]') &&
+      !raw.includes('Task id "')
+    ) {
+      return i + 1;
+    }
+  }
+  return 0;
+}
+
+function hasExhaustedHostSafetyRetries(recs, tailRec, blockInfo) {
+  if (!blockInfo?.blocked || blockInfo.kind === 'gemini_content') return false;
+  if (blockInfo.hasPrefix && !isZeroOutputBlock(tailRec)) return false;
+
+  const startIdx = findTurnStartIndex(recs);
+  let errorMsgCount = 0;
+  let sawLastHostRetry = false;
+  let zeroPlannerErrCount = 0;
+
+  for (let i = startIdx; i < recs.length; i += 1) {
+    const r = recs[i];
+    if (!r || typeof r !== 'object') continue;
+    const errStr = typeof r.error === 'string' ? r.error : '';
+    const body = typeof r.content === 'string' ? r.content : '';
+    if (r.type === 'ERROR_MESSAGE') {
+      const hay = `${errStr}\n${body}`;
+      if (SAFETY_ERROR_RE.test(hay)) {
+        errorMsgCount += 1;
+        const m = HOST_RETRY_RE.exec(hay);
+        if (m && Number.parseInt(m[1], 10) <= 1) {
+          sawLastHostRetry = true;
+        }
+      }
+    } else if ((!r.type || r.type === 'PLANNER_RESPONSE') && errStr && SAFETY_ERROR_RE.test(errStr)) {
+      if (isZeroOutputBlock(r) && !body.trim()) {
+        zeroPlannerErrCount += 1;
+      }
+    }
+  }
+
+  return sawLastHostRetry || errorMsgCount >= 2 || zeroPlannerErrCount >= 3;
+}
+
+function findLastPlannerRecord(recs, fallbackRec) {
+  if (Array.isArray(recs)) {
+    for (let i = recs.length - 1; i >= 0; i -= 1) {
+      if (recs[i]?.type === 'PLANNER_RESPONSE') return recs[i];
+    }
+  }
+  return fallbackRec;
 }
 const SKIP_REASONS = new Set([
   'user_canceled',
@@ -293,9 +391,10 @@ function isPlanMode(rec, recs) {
 
 function isZeroOutputBlock(rec) {
   const outTokens = rec.output_tokens;
+  const noTokens = outTokens === null || outTokens === undefined || Number(outTokens) === 0;
   const thinking = String(rec.thinking || '').trim();
   const toolCalls = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
-  return (outTokens === null || outTokens === undefined) && !thinking && toolCalls.length === 0;
+  return noTokens && !thinking && toolCalls.length === 0;
 }
 
 const PERSISTED_KEYS = [
@@ -372,21 +471,33 @@ function applyStopRewind(entry, curStep) {
   };
 }
 
-function finishHook({ t0, conv, decisionPayload, logLine, flightEvent }) {
+function finishHook({
+  t0,
+  stdinMs = 0,
+  phase = 'managed',
+  conv,
+  decisionPayload,
+  logLine,
+  flightEvent,
+}) {
   const durationMs = Date.now() - t0;
+  const slowThreshold = phase === 'fast_exit' ? SLOW_FAST_EXIT_THRESHOLD_MS : SLOW_OP_THRESHOLD_MS;
   if (logLine) {
     appendLog(logLine);
   }
   if (flightEvent) {
     appendFlightEvent(process.env, { ...flightEvent, durationMs });
-  } else if (durationMs >= SLOW_OP_THRESHOLD_MS) {
+  } else if (durationMs >= slowThreshold) {
     appendFlightEvent(process.env, {
       level: 'warn',
       source: 'hook-retry',
       event: 'slow_hook',
       conv,
       durationMs,
-      message: `Stop hook 执行较慢 (${durationMs}ms)`,
+      message: phase === 'fast_exit'
+        ? `Stop 快出口较慢 (${durationMs}ms, stdin=${stdinMs}ms)`
+        : `Stop hook 执行较慢 (${durationMs}ms, stdin=${stdinMs}ms)`,
+      detail: { phase, execMs: durationMs, stdinMs, tracked: phase !== 'fast_exit' },
     });
   }
   if (!decisionPayload) {
@@ -397,8 +508,10 @@ function finishHook({ t0, conv, decisionPayload, logLine, flightEvent }) {
 }
 
 function main() {
-  const t0 = Date.now();
+  const tStart = Date.now();
   const payload = readStdinJson();
+  const t0 = Date.now();
+  const stdinMs = t0 - tStart;
   if (!payload) {
     process.stdout.write('{}\n');
     return;
@@ -427,8 +540,6 @@ function main() {
     return;
   }
 
-  housekeeping();
-
   const transcript = payload.transcriptPath || '';
   if (!transcript || !existsSync(transcript)) {
     process.stdout.write('{}\n');
@@ -449,15 +560,16 @@ function main() {
 
   const now = Date.now() / 1000;
   const curStep = rec.step_index;
-  const body = typeof rec.content === 'string' ? rec.content : '';
-  const isBlocked = isGeminiFilterBlocked(body);
+  const blockInfo = detectSafetyBlock(rec);
 
-  if (!isBlocked) {
+  if (!blockInfo.blocked) {
     const preState = loadState();
     if (!Object.hasOwn(preState, conv)) {
-      finishHook({ t0, conv, decisionPayload: null, logLine: '', flightEvent: null });
+      finishHook({ t0, stdinMs, phase: 'fast_exit', conv, decisionPayload: null, logLine: '', flightEvent: null });
       return;
     }
+
+    housekeeping();
 
     withStateLock(() => {
       const state = loadState();
@@ -494,18 +606,22 @@ function main() {
       saveState(state);
     });
 
-    finishHook({ t0, conv, decisionPayload: null, logLine: '', flightEvent: null });
+    finishHook({ t0, stdinMs, phase: 'managed', conv, decisionPayload: null, logLine: '', flightEvent: null });
     return;
   }
+
+  housekeeping();
 
   if (!recs) {
     recs = tailRecords(transcript);
     if (!recs.length) {
-      finishHook({ t0, conv, decisionPayload: null, logLine: '', flightEvent: null });
+      finishHook({ t0, stdinMs, phase: 'managed', conv, decisionPayload: null, logLine: '', flightEvent: null });
       return;
     }
     rec = recs[recs.length - 1];
   }
+  const metricRec = rec.type === 'ERROR_MESSAGE' ? findLastPlannerRecord(recs, rec) : rec;
+  const hostRetriesExhausted = hasExhaustedHostSafetyRetries(recs, rec, blockInfo);
 
   const cfg = loadConfig(process.env);
   const retryWindowSec = cfg.retryWindowMin * 60;
@@ -581,7 +697,7 @@ function main() {
     }
 
     const withinWindow = !rewound && (now - Number(entry.ts || 0) <= retryWindowSec);
-    const zeroOut = isZeroOutputBlock(rec);
+    const zeroOut = blockInfo.kind === 'error_message' || (!blockInfo.hasPrefix && isZeroOutputBlock(rec));
     let tries;
     let zeroStreak;
     if (withinWindow) {
@@ -608,21 +724,34 @@ function main() {
     entry.zero_streak = zeroStreak;
     entry.ts = now;
 
-    if (zeroStreak >= zeroOutLimit) {
+    if (hostRetriesExhausted || zeroStreak >= zeroOutLimit) {
       delete entry.defer_alias;
       entry.dead = true;
       entry.dead_reason = 'context_locked';
+      if (hostRetriesExhausted && zeroStreak < zeroOutLimit) {
+        entry.zero_streak = zeroOutLimit;
+      }
       state[conv] = entry;
       saveState(state);
-      logLine = `stop conv=${conv} ladder=dead reason=context_locked tries=${tries} zero_streak=${zeroStreak}`;
+      logLine =
+        `stop conv=${conv} ladder=dead reason=context_locked tries=${tries} zero_streak=${entry.zero_streak}` +
+        `${hostRetriesExhausted ? ' host_retries_exhausted=1' : ''} block_kind=${blockInfo.kind}`;
       flightEvent = {
         level: 'error',
         source: 'hook-retry',
         event: 'circuit_breaker',
         ok: false,
         conv,
-        message: `连续零输出熔断 (tries=${tries}, zero_streak=${zeroStreak})`,
-        detail: { reason: 'context_locked', tries, zeroStreak },
+        message: hostRetriesExhausted
+          ? `宿主内置安全重试耗尽且零输出，直接熔断防空转 (${blockInfo.kind})`
+          : `连续零输出熔断 (tries=${tries}, zero_streak=${entry.zero_streak})`,
+        detail: {
+          reason: 'context_locked',
+          tries,
+          zeroStreak: entry.zero_streak,
+          hostRetriesExhausted,
+          blockKind: blockInfo.kind,
+        },
       };
       return;
     }
@@ -633,7 +762,7 @@ function main() {
       entry.dead_reason = 'max_retry';
       state[conv] = entry;
       saveState(state);
-      logLine = `stop conv=${conv} ladder=dead reason=max_retry tries=${tries}`;
+      logLine = `stop conv=${conv} ladder=dead reason=max_retry tries=${tries} block_kind=${blockInfo.kind}`;
       flightEvent = {
         level: 'error',
         source: 'hook-retry',
@@ -641,14 +770,14 @@ function main() {
         ok: false,
         conv,
         message: `达到重试上限熔断 (tries=${tries})`,
-        detail: { reason: 'max_retry', tries },
+        detail: { reason: 'max_retry', tries, blockKind: blockInfo.kind },
       };
       return;
     }
 
-    const planMode = isPlanMode(rec, recs);
-    const longAnswer = Number(rec.output_tokens || 0) >= longAnswerThreshold;
-    const totalCtx = Number(rec.input_tokens || 0) + Number(rec.cache_read_tokens || 0);
+    const planMode = isPlanMode(metricRec, recs);
+    const longAnswer = Number(metricRec.output_tokens || 0) >= longAnswerThreshold;
+    const totalCtx = Number(metricRec.input_tokens || 0) + Number(metricRec.cache_read_tokens || 0);
     const bigCtx = totalCtx >= bigContextThreshold;
 
     let tier;
@@ -697,12 +826,12 @@ function main() {
       event: 'stop_retry',
       conv,
       message: `触发分级续跑 tier=${tier} turn=${turnNum}`,
-      detail: { tier, planMode, longAnswer, bigCtx, totalCtx, zeroOut, turnNum, noteDir },
+      detail: { tier, planMode, longAnswer, bigCtx, totalCtx, zeroOut, turnNum, noteDir, blockKind: blockInfo.kind },
     };
     decisionPayload = { decision: 'continue', reason };
   });
 
-  finishHook({ t0, conv, decisionPayload, logLine, flightEvent });
+  finishHook({ t0, stdinMs, phase: 'managed', conv, decisionPayload, logLine, flightEvent });
 }
 
 try {

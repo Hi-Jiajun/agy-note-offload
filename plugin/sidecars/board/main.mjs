@@ -215,9 +215,9 @@ function scanWorkspaceCached(wsDir, dirStat) {
   const taskProgress = (cacheHit && cached.taskSig === taskSig)
     ? cached.taskProgress
     : (hasTask ? readTaskProgress(wsDir) : { done: 0, total: 0 });
-  const summary = (cacheHit && cached.statusSig === statusSig)
+  const summary = (cacheHit && (!hasStatus || cached.statusSig === statusSig))
     ? cached.summary
-    : (hasStatus ? readStatusSummary(wsDir, 120) : '');
+    : readStatusSummary(wsDir, 120);
   const inferredStatus = (cacheHit && cached.statusSig === statusSig && cached.taskSig === taskSig)
     ? cached.inferredStatus
     : inferWorkspaceStatus(wsDir, taskProgress);

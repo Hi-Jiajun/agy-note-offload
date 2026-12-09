@@ -302,6 +302,12 @@ describe('CLI 脚本：agynote / agysum / neturl', () => {
           status: 'ERROR',
           error: 'response was blocked by content safety filters',
         }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          content: '观察结果：已完成前半段二进制分析，正准备整理表格。',
+          error: "response was blocked by content safety filters: This request was blocked by Gemini's filters.",
+        }),
       ].join('\n') + '\n',
       'utf-8',
     );
@@ -310,7 +316,7 @@ describe('CLI 脚本：agynote / agysum / neturl', () => {
       encoding: 'utf-8',
     }));
     assert.equal(batchJson.blocked, 0);
-    assert.equal(batchJson.safetyErrors, 1);
+    assert.equal(batchJson.safetyErrors, 2);
     assert.equal(batchJson.modifiedFilesTotal, 5);
     assert.equal(batchJson.modifiedFiles.some((p) => p.endsWith('src/a.mjs')), true);
     assert.equal(batchJson.modifiedFiles.some((p) => p.endsWith('src/b.mjs')), true);
@@ -320,6 +326,7 @@ describe('CLI 脚本：agynote / agysum / neturl', () => {
     assert.equal(batchJson.modifiedFiles.some((p) => p.endsWith('src/dry-only.mjs')), false);
     assert.match(batchJson.steps[0].tools[0], /^apply_edits\(.*src\/a\.mjs/);
     assert.match(batchJson.steps[1].text, /\[错误: response was blocked by content safety filters\]/);
+    assert.match(batchJson.steps[2].text, /已完成前半段二进制分析.*\[安全拦截\]/);
   });
 
   it('neturl 精准查重、拒收保留关键字与隔离读写正常', () => {

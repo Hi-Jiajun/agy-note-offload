@@ -395,6 +395,72 @@ function executeFixture(fixture) {
       return;
     }
 
+    if (fixture.kind === 'safety_error_and_host_retries') {
+      // 1) 宿主内置 Retries remaining 3->2->1 全部耗尽且零输出停在 PLANNER_RESPONSE.error：
+      //    直接落账 context_locked 熔断且不再返回 continue 烧配额，下轮重复/继续由 PreInvocation 零配额拦截
+      const exhConv = fixture.exhaustedConvId;
+      runHook(NOTICE, {
+        conversationId: exhConv,
+        initialNumSteps: 1,
+        lastUserInput: '/note-offload 执行安全审计任务',
+      }, sb.env);
+      const exhT = join(sb.root, 'r09-exhausted.jsonl');
+      writeFileSync(exhT, `${[
+        { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n/note-offload 执行安全审计任务\n</USER_REQUEST>' },
+        { step_index: 23, type: 'PLANNER_RESPONSE', model: 'claude-sonnet-5-5-low', output_tokens: 0, content: '', error: 'response was blocked by content safety filters' },
+        { step_index: 24, type: 'ERROR_MESSAGE', error: 'A response attempt was blocked by content safety filters\nRetries remaining: 3', content: 'Error: A response attempt was blocked by content safety filters Retries remaining: 3' },
+        { step_index: 25, type: 'PLANNER_RESPONSE', model: 'claude-sonnet-5-5-low', output_tokens: 0, content: '', error: 'response was blocked by content safety filters' },
+        { step_index: 26, type: 'ERROR_MESSAGE', error: 'A response attempt was blocked by content safety filters\nRetries remaining: 2', content: 'Error: A response attempt was blocked by content safety filters Retries remaining: 2' },
+        { step_index: 27, type: 'PLANNER_RESPONSE', model: 'claude-sonnet-5-5-low', output_tokens: 0, content: '', error: 'response was blocked by content safety filters' },
+        { step_index: 28, type: 'ERROR_MESSAGE', error: 'A response attempt was blocked by content safety filters\nRetries remaining: 1', content: 'Error: A response attempt was blocked by content safety filters Retries remaining: 1' },
+        { step_index: 29, type: 'PLANNER_RESPONSE', model: 'claude-sonnet-5-5-low', output_tokens: 0, content: '', error: 'response was blocked by content safety filters' },
+      ].map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf-8');
+      assert.equal(runHook(RETRY, { conversationId: exhConv, transcriptPath: exhT }, sb.env), '{}');
+      const stExh = JSON.parse(readFileSync(join(sb.dataDir, '.filter-retry-state.json'), 'utf-8'))[exhConv];
+      assert.equal(stExh.dead, true);
+      assert.equal(stExh.dead_reason, 'context_locked');
+      const blockedNudge = JSON.parse(runHook(NOTICE, {
+        conversationId: exhConv,
+        initialNumSteps: 30,
+        lastUserInput: '继续',
+      }, sb.env));
+      assert.equal(blockedNudge.terminationBehavior, 'terminate');
+      assert.match(blockedNudge.injectSteps[0].systemMessage.metadata.user_markdown, /上下文锁定/);
+
+      // 2) 新版 Gemini 4 输出有效前半段正文后遭遇 error 字段中段拦截：按分级落盘保护已查实成果
+      const midConv = fixture.midstreamErrConvId;
+      runHook(NOTICE, {
+        conversationId: midConv,
+        initialNumSteps: 1,
+        lastUserInput: '/note-offload 分析模块配置',
+      }, sb.env);
+      const midT = join(sb.root, 'r09-midstream-err.jsonl');
+      writeFileSync(midT, `${[
+        { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n/note-offload 分析模块配置\n</USER_REQUEST>' },
+        {
+          step_index: 15,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-xhigh',
+          output_tokens: 1800,
+          content: '观察结果：已完成前半段配置解析并确认关键模块入口，接下来继续整理完整清单。',
+          error: "response was blocked by content safety filters: This request was blocked by Gemini's filters.",
+        },
+      ].map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf-8');
+      const midOut = runHook(RETRY, { conversationId: midConv, transcriptPath: midT }, sb.env);
+      assert.match(midOut, /"decision":"continue"/);
+      assert.match(midOut, /\[落盘\]/);
+
+      // 3) 未启用落盘且未绑定工作台的普通会话遇到 error 安全拦截仍保持零介入
+      const unmConv = fixture.unmanagedConvId;
+      const unmT = join(sb.root, 'r09-unmanaged.jsonl');
+      writeFileSync(unmT, `${[
+        { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n普通日常问题\n</USER_REQUEST>' },
+        { step_index: 5, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', output_tokens: 0, content: '', error: "response was blocked by content safety filters: This request was blocked by Gemini's filters." },
+      ].map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf-8');
+      assert.equal(runHook(RETRY, { conversationId: unmConv, transcriptPath: unmT }, sb.env), '{}');
+      return;
+    }
+
     throw new Error(`未知回放夹具类型: ${fixture.kind}`);
   } finally {
     sb.cleanup();

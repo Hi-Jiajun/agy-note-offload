@@ -215,6 +215,19 @@ describe('core 共享内核：路径隔离、配置可选项、冲突检测、�
     writeFileSync(join(ws4, 'status.md'), '# 进度\n- 正在推进测试\n', 'utf-8');
     assert.equal(inferWorkspaceStatus(ws4, { done: 1, total: 3 }), 'WIP');
     assert.equal(inferWorkspaceStatus(ws4, { done: 3, total: 3 }), 'DONE');
+
+    // 无 status.md 时优雅回退最新非 task.md 的 Markdown 标题，仅含 task.md 时回退 task.md，无 .md 返回空
+    const wsHandover = join(sb.noteRoot, 'ct-handover-ws');
+    const wsTaskOnly = join(sb.noteRoot, 'task-only-ws');
+    const wsNoMd = join(sb.noteRoot, 'no-md-ws');
+    for (const d of [wsHandover, wsTaskOnly, wsNoMd]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(wsHandover, 'task.md'), '# 通用任务单\n', 'utf-8');
+    writeFileSync(join(wsHandover, 'handover-to-9th.md'), '# 第 8 任至第 9 任总控换届交接\n\n详细内容\n', 'utf-8');
+    assert.equal(readStatusSummary(wsHandover), '[handover-to-9th.md] 第 8 任至第 9 任总控换届交接');
+    writeFileSync(join(wsTaskOnly, 'task.md'), '# 独立巡检任务\n', 'utf-8');
+    assert.equal(readStatusSummary(wsTaskOnly), '[task.md] 独立巡检任务');
+    writeFileSync(join(wsNoMd, 'data.json'), '{}\n', 'utf-8');
+    assert.equal(readStatusSummary(wsNoMd), '');
   });
 
   it('文件锁自动清理已退出 PID 的死锁残留', () => {

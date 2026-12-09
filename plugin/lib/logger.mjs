@@ -14,6 +14,7 @@ import { getDataDir, getPluginRoot } from './paths.mjs';
 export const DEFAULT_LOG_MAX_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_LOG_MAX_FILES = 3;
 export const SLOW_OP_THRESHOLD_MS = 100;
+export const SLOW_FAST_EXIT_THRESHOLD_MS = 250;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30 * 60 * 1000;
 
 const HOME_DIR_RE = new RegExp('/(?:' + 'ho' + 'me|' + 'Us' + 'ers)/[^/\\s"\'`]+', 'g');
@@ -343,6 +344,9 @@ export function summarizeFlightEvents(dataDirOrEnv = process.env, { windowMs = 2
   const byLevel = { info: 0, warn: 0, error: 0 };
   const bySource = {};
   let slowCount = 0;
+  let slowFastExitCount = 0;
+  let slowManagedCount = 0;
+  let maxDurationMs = 0;
   let lockTimeoutCount = 0;
   let blockedCount = 0;
   const recentErrors = [];
@@ -352,12 +356,19 @@ export function summarizeFlightEvents(dataDirOrEnv = process.env, { windowMs = 2
     byLevel[lv] += 1;
     const src = ev.source || 'unknown';
     bySource[src] = (bySource[src] || 0) + 1;
+    const dur = Number.isFinite(ev.durationMs) ? Number(ev.durationMs) : 0;
+    if (dur > maxDurationMs) maxDurationMs = dur;
     if (
       ev.event === 'slow_hook' ||
       ev.event === 'slow_api' ||
       (Number.isFinite(ev.durationMs) && ev.durationMs >= SLOW_OP_THRESHOLD_MS)
     ) {
       slowCount += 1;
+      if (ev.detail?.phase === 'fast_exit') {
+        slowFastExitCount += 1;
+      } else if (ev.detail?.phase === 'managed') {
+        slowManagedCount += 1;
+      }
     }
     if (ev.event === 'lock_timeout') {
       lockTimeoutCount += 1;
@@ -376,6 +387,9 @@ export function summarizeFlightEvents(dataDirOrEnv = process.env, { windowMs = 2
     byLevel,
     bySource,
     slowCount,
+    slowFastExitCount,
+    slowManagedCount,
+    maxDurationMs,
     lockTimeoutCount,
     blockedCount,
     recentErrors,
